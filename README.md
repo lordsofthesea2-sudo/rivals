@@ -1,164 +1,218 @@
-# RivalsAimbot v2.0.0
+# RivalsAimbot v3.0.0
 
-Aimbot + **FOV circle** + **ESP** para **Rivals** (Roblox), en un solo archivo Luau autocontenido. Reescrito para **Delta Executor en Android / iOS** (y funciona igual en PC): UI movil-first que no se cierra al morir, botones en pantalla, recuperacion automatica de la UI y degradacion segura cuando el ejecutor no tiene `Drawing`, hooks o `writefile`.
+Aimbot + **Auto Fire** para **Rivals** (Roblox), en un solo archivo Luau autocontenido. Reescrito desde cero para **Delta Executor en Android / iOS** y **PC**: interfaz mínima, botones flotantes en pantalla, hook de *silent aim* con caída automática a **Camera Aim** y disparo por remoto, `firesignal`, `Activate`, input virtual o `mouse1click`.
 
-- Script: `RivalsAimbot.lua` (~3960 lineas, sin librerias externas, sin `wait()`, sin `error()`/`assert()` en runtime).
-- Entrada: `xpcall(INIT.main, ...)`; cada callback, hook y loop va envuelto con `pcall`/`xpcall`.
-- Log en consola: solo arranque, cambios de modo, remotes detectados y errores capturados (una linea por tag, sin spam).
+> v3 elimina todo lo que tenía v2: **no hay ESP, círculo de FOV, triggerbot, stats, perfiles, temas ni pestañas**. Solo Aimbot, Auto Fire, interfaz mínima y estado.
 
-## Como cargar
+- Script: `RivalsAimbot.lua` (3165 líneas, sin librerías externas, sin `Drawing`, sin `writefile` obligatorio).
+- Entrada: `xpcall(INIT.main, ...)`; cada callback, hook y loop está protegido con `pcall`/`xpcall`; no hay `error()`/`assert()` en runtime.
+- Log en consola: solo arranque, cambios de modo, detección de remotes/métodos y errores capturados. Prefijo `[RivalsAimbot]`.
 
-Pega el contenido de `RivalsAimbot.lua` en tu ejecutor, o publicalo como raw y usa:
+## Cómo cargar
+
+La URL raw publicada es:
 
 ```lua
-loadstring(game:HttpGet("https://TU-RAW-AQUI/RivalsAimbot.lua"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/lordsofthesea2-sudo/rivals/main/RivalsAimbot.lua"))()
 ```
 
-Al arrancar veras algo como:
+Pégalo en la consola de Delta y ejecútalo. Si ya había una instancia de RivalsAimbot cargada, primero se descarga sola (restaura hooks, destruye la UI, desconecta eventos) y luego monta la nueva.
+
+Al arrancar verás algo como:
 
 ```
-[RivalsAimbot] mobile mode: touch AIM button, auto-fire toggle
-[RivalsAimbot] remote candidate: Workspace.MeChar.Rifle.FireWeapon (Workspace)
-[RivalsAimbot] hooks=on silent=on input=touch
-[RivalsAimbot] loaded v2.0.0 | ui=true (CoreGui) | overlays=drawing | drawing=true | remotes=1
+[RivalsAimbot] v3.0.0 starting (mobile)
+[RivalsAimbot] executor APIs unavailable: hookmetamethod, gethui, protect_gui, firesignal, writefile (continuing with fallbacks)
+[RivalsAimbot] remote candidate: Workspace.MeChar.Rifle.FireWeapon
+[RivalsAimbot] hook installed: namecall (remotes=1)
+[RivalsAimbot] fire method: firesignal
+[RivalsAimbot] ready: active=true silent=true remotes=1 hook=namecall viewport=360x640
+[RivalsAimbot] mode: Silent Aim via Workspace.MeChar.Rifle.FireWeapon
+[RivalsAimbot] firing remote used: Workspace.MeChar.Rifle.FireWeapon via FireServer
 ```
 
-Volver a ejecutar el script descarga la instancia anterior (restaura hooks, destruye la UI, cierra conexiones) antes de montar la nueva. No queda ninguna UI duplicada.
+La línea `executor APIs unavailable: ...` es informativa: el script sigue funcionando con lo que tenga el ejecutor.
 
-## Delta Android / iOS — guia rapida
+## Delta Android / iOS — guía rápida
 
-| Elemento | Que hace |
+1. Ejecuta el `loadstring` de arriba con el juego ya cargado.
+2. Arranca con **AIM ON** y **FIRE ON** (los valores por defecto son `Enabled=true`, `AutoFire=true`, `SilentAim=true`).
+3. En móvil, toca el botón flotante **AIM** para activar/pausar el aimbot y **FIRE** para activar/pausar el disparo automático. No hace falta tocar la pantalla para disparar ni mantener ningún dedo apoyado.
+4. Si quieres ajustar algo, abre el panel con el botón redondo **R** (o pulsa `RightControl` si tienes teclado físico).
+5. **PANIC** apaga todo: desactiva aimbot/disparo, destruye la UI, desconecta eventos y restaura hooks. El script queda descargado; hay que volver a ejecutarlo.
+
+### Botones flotantes (siempre visibles)
+
+Son botones de 56x56 en la esquina inferior derecha, apilados de abajo hacia arriba y reubicados cuando cambia el tamaño del viewport:
+
+| Botón | Qué hace |
 |---|---|
-| **Botón flotante 56x56** (`FloatButton`, esquina superior derecha) | Reabre la ventana si la minimizaste o cerraste con `X`/`—`. |
-| **AIM ON / AIM OFF** (abajo a la izquierda) | En movil el aimbot arranca **pausado**. Toca **AIM ON** para activar la asistencia de camara; **AIM OFF** la pausa. El status pill de la barra superior refleja el estado. |
-| **FIRE ON / FIRE OFF** | `ON`: auto-disparo mientras haya objetivo dentro del FOV (con `Auto Fire` activo). `OFF`: no dispara salvo que toques la **zona de fuego** (si `Touch Zone Fire` esta activo). |
-| **PANIC** | Desactivacion total: apaga aimbot/ESP, oculta el circulo FOV, destruye la UI, desconecta todo y restaura hooks. El script queda descargado; hay que re-ejecutarlo. |
-| **Zona de fuego** | Toques en la zona configurada (`Fire Zone`: `Corner` por defecto, `RightHalf`, `BottomHalf`) cuentan como disparo mientras el dedo este apoyado. Multi-touch rastreado por `UserInputId`. |
+| **AIM ON / AIM OFF** | En móvil activa o pausa la asistencia (`touchAim`). En PC alterna `Enabled`. El texto y el color reflejan el estado. |
+| **FIRE ON / FIRE OFF** | Activa o pausa `Auto Fire`. |
+| **PANIC** | Descarga completa y segura del script. |
+| **R** (solo visible con el panel minimizado/cerrado) | Reabre el panel. |
 
-- En movil los keybinds de PC no se muestran como pickers: la pagina **Config** muestra `Touch` en su lugar. Si hay teclado fisico conectado, `End` sigue funcionando como PANIC.
-- La ventana se escala sola: `UIScale = clamp(min(viewport.X/520, viewport.Y/760), 0.55, 1.0)` y se recentra dentro del area visible usando `GuiService:GetGuiInset()`. Se recalcula al cambiar el viewport o la camara.
-- Arrastra la ventana desde la barra superior con un dedo; el arrastre queda limitado a la pantalla.
+En PC el botón AIM muestra `AIM ON/OFF` según `Enabled`; el panel y los flotantes siguen funcionando igual.
 
-## PC vs movil
+## Panel
 
-| Aspecto | PC | Movil (Delta Android/iOS) |
-|---|---|---|
-| Deteccion | `TouchEnabled = false` | `UserInputService.TouchEnabled` o `GuiService:IsTenFootInterface()` |
-| Aimbot | `Enabled` (arranca ON) | Arranca pausado hasta pulsar **AIM ON** |
-| Disparo | `Auto Fire` + click virtual (`VirtualInputManager` / `mouse1click` / `firesignal` / `Tool:Activate`) | `Auto Fire` + **FIRE ON** o zona tactil; hook del remote (`FireServer`) o `firesignal(Tool.Activated)` |
-| Botones en pantalla | No | AIM / FIRE / PANIC + FAB |
-| Hotkeys | RightShift / RightControl / RightAlt / End | Solo con teclado fisico; visibles como `Touch` |
-| FOV por defecto | 120 px | 140 px |
-| Keybinds en Config | Pickers (clic y pulsa tecla; `Esc` cancela) | Etiquetas `Touch` |
+- Tamaño lógico `300x360`, escalado con `UIScale = clamp(min(viewport.X / 360, viewport.Y / 520), 0.6, 1.0)`.
+- Tema oscuro `18,18,24`, acento `170,90,255`, radio de esquina 12.
+- Cabecera arrastrable (ratón o un dedo) con título `RIVALS`, insignia `v3.0`, botón `-` (minimizar) y botón `X` (cerrar). Ambos dejan visible el botón redondo `R`.
+- Si el juego destruye o desemparenta la UI, el watchdog (cada 2 s) la reconstruye **como máximo una vez cada 5 s**, sin duplicar conexiones.
+- Padre de la UI en orden: `gethui()` → `CoreGui` (+ `protect_gui`) → `PlayerGui`. `ResetOnSpawn=false`, `IgnoreGuiInset=true`, `DisplayOrder=999`.
 
-## Interfaz
+### Controles
 
-- `ScreenGui` `RivalsAimbotUI`: `gethui()` > `CoreGui` (+ `protect_gui`) > `PlayerGui`; `ResetOnSpawn=false`, `IgnoreGuiInset=true`, `DisplayOrder=999`. Hijos: `Holder`, `FloatButton`, `FireButton`, `AimButton`, `PanicButton`, `OverlayLayer` (y `Dock` al minimizar).
-- Si el juego destruye o desemparenta la UI (`Destroying`, `AncestryChanged`, watchdog cada 2 s), se reconstruye sola **como maximo una vez cada 5 s**, sin duplicar conexiones ni loops.
-- Ventana 440x700: barra superior con titulo, status pill `ON/OFF` con punto animado, `—` minimizar (barra compacta con `OPEN`), `X` cerrar y `PANIC` siempre visible. Botones de 44x44 dp o mas; sliders con knob de 28 dp que responden a `TouchMoved`, `InputChanged` y mouse; dropdowns con popup.
-- Tabs: **Aimbot**, **Visuals**, **Config**. Fuente `BuilderSans` con fallback `Gotham`/`SourceSansBold`.
+**Interruptores**
 
-## Controles
-
-### Aimbot
-
-| Control | Que hace |
-|---|---|
-| `Enabled` | Interruptor maestro. |
-| `Silent Aim` | ON: reescribe los argumentos del remote de disparo (requiere hooks). OFF o sin hooks: Camera Aim. |
-| `Auto Fire` | Dispara solo cuando hay objetivo alineado (en movil ademas requiere **FIRE ON** o toque en zona). |
-| `Visible Check` | Raycast camara -> objetivo; ignora tu personaje, el objetivo y objetos no colisionables. Si esta OFF no se lanza ningun raycast. |
-| `Team Check` | Ignora companeros de `Team`. |
-| `FOV` (10-600 px) | Radio en pixeles desde el centro del viewport. |
-| `Head Chance` (0-100%) | Probabilidad de apuntar a cabeza en vez de torso. |
-| `Smoothness` (1-10) | Velocidad de seguimiento de camara en Camera Aim. |
-| `Reaction` (0-250 ms) | Retardo antes de fijar un jugador nuevo como objetivo. |
-| `Miss Chance` (0-20%) | Probabilidad de desviar el disparo. |
-| `Fire Delay` (0.02-0.5 s) | Cadencia minima; si el `Tool` expone un cooldown mayor, se respeta el mayor. |
-| `Priority` | `Crosshair` (mas cerca del centro) o `Distance` (mas cerca de la camara). |
-| `Show FOV` | Muestra u oculta el circulo FOV. |
-| `FOV follows aimbot` | ON: radio = slider `FOV`. OFF: radio = `FOV Radius (manual)`. |
-| `FOV Radius (manual)` (10-600 px) | Radio manual del circulo. |
-| `Touch Zone Fire` / `Fire Zone` (solo movil) | Activa la zona tactil de disparo y elige `Corner`, `RightHalf` o `BottomHalf`. |
-
-### Visuals (ESP)
-
-| Control | Que hace |
-|---|---|
-| `ESP` | Interruptor maestro del ESP. |
-| `Boxes` | Caja de 8 esquinas calculada con `Model:GetBoundingBox()` proyectada a pantalla. |
-| `Names` | Nombre + distancia: `Nombre [42m]`, tamano de texto escalando con la distancia, `TextStrokeTransparency=0.5`. |
-| `Health Bar` | Barra verde -> amarillo -> rojo segun vida. |
-| `Snaplines` | Linea desde el borde inferior central hasta el objetivo. |
-| `Target Highlight` | Resalta al objetivo actual: borde mas grueso (3 px) + tinte accent + `Highlight` del pool (solo el objetivo actual). |
-| `Visible Check (dim)` | Si el objetivo no tiene linea de vision, atenua caja/nombre/barra (transparencia 0.6) en vez de ocultarlo. |
-| `Max Distance` (50-1000 studs) | Distancia maxima renderizada. |
-| `ESP Update` (5-20 Hz, default 10) | Frecuencia del loop ESP, separado del RenderStepped. |
-| Colores | Presets configurables de enemigo (`255,70,70`), aliado (`70,180,255`), NPC (`255,190,50`) y accent. |
-
-- Renderer unico: `Drawing` (1 circulo + 30 slots de 5 primitivas) si funciona completo; si no, pool de frames reciclados en `OverlayLayer` (30 slots). Nunca mezclados, nunca instancias por frame.
-- NPCs: modelos dentro de `Workspace.Enemies` (hasta 20), color amarillo.
-- `Highlight`: pool de 20 instancias en `Workspace.RivalsAimbot_HL`; solo se asigna al objetivo actual. Se destruye en PANIC.
-
-### Config
-
-| Control | Que hace |
-|---|---|
-| `Save` | Guarda en `getgenv().RivalsAimbotConfig` y, si hay `writefile`, en `RivalsAimbotConfig.json`. |
-| `Load` | Lee `RivalsAimbotConfig.json` (`isfile`/`readfile`) o, si no, `getgenv().RivalsAimbotConfig`; sanea rangos/tipos y sincroniza la UI. |
-| `Reset` | Vuelve a los valores por defecto. |
-| Swatches | Presets de accent y de colores de ESP. |
-| `Hitscan` / `Bullet Speed` | Prediccion hitscan (`ping/2 + 0.01`) o proyectil (`distancia / Bullet Speed`). |
-
-### API global
-
-`getgenv().RivalsAimbot`: `Unload()`, `SaveConfig()`, `LoadConfig()`, `ResetConfig()`, `SetEnabled(bool)`, `SetSilent(bool)`, `RebuildUI()`, `Config`, `State`, `version`, `__instance`.
-
-## Si a Delta le falta algo
-
-| API ausente | Que pasa |
-|---|---|
-| `Drawing` | El circulo FOV y el ESP usan frames reciclados (`overlays=frame`, `drawing=false`). Todo sigue funcionando. |
-| `hookmetamethod` / `hookfunction` | Log `no hookmetamethod/hookfunction on this executor; silent aim disabled, camera aim only`. El aimbot usa Camera Aim y la camara converge al objetivo. |
-| Remote de disparo no interceptable / `firesignal` ausente | Log `no mobile fire method available ...; auto-fire disabled, camera assist only`. El aimbot sigue apuntando con la camara; dispara tu manualmente. |
-| `writefile` / `readfile` / `isfile` | La config persiste solo en `getgenv().RivalsAimbotConfig` (`Save`/`Load` siguen funcionando en la sesion). |
-| `gethui` | La UI intenta `CoreGui` (con `protect_gui` si existe) y si falla `Players.LocalPlayer.PlayerGui`. |
-| `protect_gui` | La UI se crea igual, sin proteccion. |
-| `setthreadidentity` | Se usa si existe; no es necesario. |
-| `syn.request` / `http_request` / `request` / `getcustomasset` | No se usan en ningun punto. |
-
-## Solucion de problemas: "se sale el script"
-
-1. **Mira la consola de Delta** (boton de consola/logs del ejecutor). Busca lineas `[RivalsAimbot]`. Si hay `fatal: ...`, ese es el error exacto de arranque; si hay `error in <tag>: ...`, ese callback fallo una vez y el script siguio.
-2. **Desactiva `Silent Aim`** en la pestana Aimbot. Si el problema desaparece, el hook del remote en ese ejecutor/juego es el causante: en Delta movil muchos ejecutores no permiten hooks estables. Con Silent Aim OFF el script trabaja en Camera Aim.
-3. **Baja `ESP Update` a 5-8 Hz** en Visuals. En telefonos de gama baja, 10-20 Hz con muchos jugadores suma carga.
-4. **Desactiva `Target Highlight`**. Los `Highlight` son caros en movil y en algunos juegos provocan cierres; el pool se crea solo si esta activado al cargar.
-5. **Desactiva `Visible Check`** si el juego tiene muchas partes o raycasts costosos; con el toggle OFF no se lanza ningun raycast.
-6. **Prueba forzar `PlayerGui` si `gethui` falla**: si tras cargar no ves la ventana, revisa el log; si dice `no GUI parent`, tu ejecutor no expone `gethui` ni `CoreGui`. Usa la API `getgenv().RivalsAimbot.RebuildUI()` cuando el juego haya cargado del todo.
-7. **No ejecutes el script dos veces a la vez**: la segunda instancia descarga la primera automaticamente. Si una carga anterior quedo a medias, `PANIC` o `End` limpia todo.
-8. **Mira si el juego te expulsa** (kick) en vez de cerrarse el script: eso es del servidor del juego (anti-cheat), no de un error Lua. Baja `Head Chance`/`Miss Chance`/`Fire Delay` o prueba en un servidor privado.
-9. **Pide capturas de pantalla y logs al chat de soporte** si nada de lo anterior lo arregla: la linea `loaded v2.0.0 | ...` y las lineas `error in`/`fatal` dicen exactamente que fallo.
-
-## Calibracion natural
-
-| Parametro | Discreto | Natural | Nota |
+| Control | Clave | Por defecto | Qué hace |
 |---|---|---|---|
-| `HeadChance` | 15-35% | 50-70% | 100% canta; 55-65% con `Reaction` 60-90 ms y `Miss` 3-5%. |
-| `Smoothness` | 1-3 | 5-7 | En Camera Aim; en Silent Aim no afecta al hit. |
-| `MissChance` | 0% | 3-6% | 3-5% es raro pero rompe la sensacion de infalible. |
-| `FireDelay` | 0.02-0.04 | 0.07-0.12 | Deja respirar entre rafagas. |
-| `Reaction` | 0-30 ms | 60-110 ms | Simula tiempo de reaccion humano. |
-| `FOV` | 60-90 | 120-160 (PC) / 140-180 (movil) | En 4K el mismo radio cubre menos pantalla. |
+| **Aimbot** | `Enabled` | ON | Interruptor maestro. En móvil se combina con `touchAim` (AIM ON/OFF); en PC con `Enabled` (AIM o `RightShift`). Si está apagado no selecciona objetivo, no mueve la cámara y no dispara. |
+| **Auto Fire** | `AutoFire` | ON | Dispara automáticamente cuando hay objetivo válido y se cumplen las condiciones. También se controla con FIRE ON/OFF. |
+| **Silent Aim (off = Camera)** | `SilentAim` | ON | ON: intercepta el remoto de disparo y reescribe la dirección/posición. OFF: usa Camera Aim (mueve la cámara suavemente y dispara cuando el ángulo es ≤ 0.75°). |
+| **Visible Check** | `VisibleCheck` | OFF | ON: raycast desde la cámara al punto de impacto; si el primer punto está tapado, prueba el punto alternativo; nunca descarta obstáculos transparentes y sin colisión. OFF: no hace raycast (más compatible). |
+| **Team Check** | `TeamCheck` | ON | Ignora jugadores del mismo equipo **solo** cuando ambos equipos (`player.Team` y `LocalPlayer.Team`) existen y son iguales. Si el juego no usa `Team`, no filtra a nadie. |
+| **Hitscan prediction (ping/2)** | `Hitscan` | OFF | OFF: predicción `t = distancia / BulletSpeed`. ON: `t = ping / 2 + 0.01` (ping leído de `Stats.Network.ServerStatsItem["Data Ping"]`, con respaldo si no existe). |
 
-## Limitaciones conocidas
+**Sliders**
 
-- **Validacion en servidor**: si Rivals valida direccion, cadencia, municion o posicion del canon en el servidor, el Silent Aim puede no aplicarse. Usa Camera Aim o ajusta `Hitscan`/`BulletSpeed`.
-- **Remotes desconocidos o renombrados**: el diagnostico esta en el log (`remote candidate`, `firing remote used`). Si no aparece ningun remote, el script usa Camera Aim.
-- **Forma de argumentos distinta**: si el remote no lleva `Vector3`/`CFrame` reconocible, se registra una linea y se cae a Camera Aim.
-- **Keybinds**: los pickers de PC se guardan en la config; en movil la pagina Config muestra `Touch`.
-- **Verificacion**: compilado con `luau-compile` y ejercitado en un harness Luau simulado (movil 360x640 con `Drawing`+hooks+archivos, movil 360x640 sin `Drawing`/hooks/archivos, PC 1280x720). No se probo en un dispositivo Delta real; el comportamiento exacto de hooks/`Drawing` depende de la version del ejecutor.
+| Control | Clave | Rango | Por defecto | Qué hace |
+|---|---|---|---|---|
+| **FOV (px)** | `FOV` | 20–600 | 220 móvil / 160 PC | Radio en píxeles alrededor del centro de la pantalla. Solo se muestra como número/slider, no dibuja círculo. |
+| **Head %** | `HeadChance` | 0–100 | 65 | Probabilidad de apuntar a `Head` (con variación aleatoria de ±0.12 studs). El resto apunta a `UpperTorso`/`HumanoidRootPart` con offset. Nunca repite el mismo punto dos veces seguidas. |
+| **Smoothness** | `Smoothness` | 1–10 | 6 | Velocidad del Camera Aim: `alpha = 1 - exp(-Smoothness * 10 * dt)`. |
+| **Reaction** | `ReactionMs` | 0–250 ms | 40 | Retardo antes de fijar un objetivo nuevo. |
+| **Miss Chance** | `MissChance` | 0–20 % | 3 | Probabilidad de desviar el disparo entre 2° y 5° respecto al objetivo. |
+| **Fire Delay** | `FireDelay` | 0.02–0.5 s | 0.06 | Cadencia mínima entre disparos. Respeta además el cooldown del arma si el juego expone `FireDelay`, `ShotDelay`, `FireCooldown`, `Cooldown`, `FireRate` o `FireInterval`. |
+| **Bullet Speed** | `BulletSpeed` | 200–2000 st/s | 900 | Velocidad de proyectil usada para la predicción con `AssemblyLinearVelocity` del `HumanoidRootPart`. |
 
-## Archivos
+**Dropdown**
 
-- `RivalsAimbot.lua`: script completo. Secciones: `SERVICES`, `CONFIG`, `STATE`, `UTILS`, `TARGETS`, `HUMANIZE`, `REMOTES`, `AIMBOT`, `ESP`, `UI`, `CONFIG IO`, `INIT`, `ENTRY`.
-- `README.md`: este documento.
+| Control | Clave | Opciones | Por defecto | Qué hace |
+|---|---|---|---|---|
+| **Priority** | `Priority` | `Crosshair` / `Distance` | `Crosshair` | `Crosshair`: el objetivo más cercano al centro de la pantalla dentro del FOV. `Distance`: el más cercano al personaje local dentro del FOV. Si no hay nadie dentro del FOV, no hay objetivo. |
+
+**Hotkeys de PC** (esquema `Keys` en la configuración)
+
+| Tecla | Acción |
+|---|---|
+| `RightShift` | Alterna AIM (en PC, `Enabled`; en móvil con teclado físico, `touchAim`). |
+| `RightControl` | Muestra u oculta el panel. |
+| `End` | PANIC / descarga completa. |
+
+### Cómo elige y dispara
+
+- Objetivos: `Players:GetPlayers()` menos `LocalPlayer`, vivos, con `Character`, `Humanoid`, `HumanoidRootPart` y `Head`/`UpperTorso`. También considera NPCs dentro de `Workspace.Enemies` si existen. Se evalúan como máximo 50 jugadores por frame; los registros se refrescan con eventos o como mucho cada 0.5 s.
+- Punto de impacto: `Head` o torso según `HeadChance`, con offset aleatorio; predicción por velocidad; `MissChance` aplica una desviación angular de 2°–5°.
+- **Silent Aim**: instala `hookmetamethod(game, "__namecall", ...)` + `getnamecallmethod()`, detecta `FireServer`/`InvokeServer` sobre el remoto de disparo y reescribe el `Vector3` de dirección/posición u `CFrame` de los argumentos. Si `__namecall` no está disponible o no reconoce el remoto, usa `hookfunction` sobre los métodos descubiertos. Si nada de eso funciona (dos llamadas sin argumentos de puntería, o argumentos no reescribibles), marca `silentSupported=false` y pasa a Camera Aim.
+- **Camera Aim**: mueve la cámara con lerp exponencial por frame; en móvil escribe la `CFrame` de la cámara dentro de `BindToRenderStep("RivalsAimbotCam", Enum.RenderPriority.Camera.Value + 1, ...)` si existe, o en `RenderStepped`. Solo dispara cuando el ángulo entre la mirada y el objetivo es ≤ 0.75°.
+- **Auto Fire**: exige `AutoFire` ON, objetivo válido, `VisibleCheck` si está activo, que el arma no esté recargando (detecta nombres/atributos de recarga, munición o `Reload` si el juego los expone), `FireDelay` y cooldown legibles. En Camera Aim exige además ángulo ≤ 0.75°. En móvil no requiere toques en pantalla.
+- **Ruta silent de Auto Fire**: si hay remoto y hook funcional, llama `remote:FireServer(origin, look)` de forma sintética para que el hook lo reescriba. Si el hook no reconoce/reescribe esa llamada sintética, se bloquea (no se deja pasar un disparo sin reescribir) y se usa el fallback físico.
+- **Fallback físico**, en este orden: (1) `firesignal(tool.Activated)`, (2) `tool:Activate()`, (3) `VirtualInputManager:SendMouseButtonEvent` / `SendMouseButtonEventAtInputPosition`, (4) `mouse1click` o `mouse1press`+`mouse1release`. Se registra una vez `fire method: <nombre>` en consola.
+
+### Descubrimiento de remoto de disparo
+
+Se escanea `ReplicatedStorage`, `Workspace` y `LocalPlayer` (`Backpack`, `Character`, `PlayerGui`) hasta profundidad 5 y con presupuesto máximo de 400 descendientes. Es candidato todo `RemoteEvent`, `UnreliableRemoteEvent` o `RemoteFunction` cuyo nombre contenga `fire`, `shoot`, `shot`, `bullet`, `attack`, `trigger`, `blast`, `projectile`, `gun` (y no contenga `reload`, `equip`, `anim`, `sound`, `effect`, `flash`, `skin`, `camera`, `emote`, `chat`, `shop`), o que esté dentro de la `Tool` equipada. Cada candidato se registra como `[RivalsAimbot] remote candidate: <ruta completa>`.
+
+## Línea de estado (footer, 2 líneas)
+
+```
+MODE: SILENT | TARGET: yes | remotes: 1
+FIRE: silent (FireWeapon) | FPS 60
+```
+
+**Línea 1**
+
+- `MODE: SILENT` cuando el aimbot está activo, `SilentAim` está ON, hay remoto y hook válido. `MODE: CAMERA` en cualquier otro caso (sin hook, sin remoto, `SilentAim` OFF, hook roto o AIM pausado).
+- `TARGET: yes` si hay un objetivo válido fijado ahora mismo; `no` si no hay nadie en el FOV o el aimbot está pausado.
+- `remotes: N` cantidad de remotos candidatos descubiertos.
+
+**Línea 2**
+
+- `FIRE: NO TARGET`: no hay objetivo válido (o el aimbot está pausado).
+- `FIRE: silent (<nombre del remoto>)`: ruta silent lista; los disparos salen reescritos por el remoto.
+- `FIRE: OK (<método>)`: sin ruta silent, pero hay un método físico disponible (`firesignal`, `activate`, `SendMouseButtonEvent`, `SendMouseButtonEventAtInputPosition`, `mouse1click`, `mouse1press`...).
+- `FIRE: NO METHOD`: no hay objetivo silencioso posible ni método físico. El auto-disparo queda inactivo; se registra una vez en consola el aviso `no fire method available (...)`. En ese estado el aimbot puede seguir moviendo la cámara en Camera Aim, pero no hay forma de disparar.
+- `[auto off]` se añade al final cuando `Auto Fire` está apagado.
+- `FPS N` al final.
+
+## `FIRE: NO METHOD` y otros estados
+
+| Lo que ves | Significado | Qué hacer |
+|---|---|---|
+| `FIRE: NO METHOD` | El ejecutor no dio `firesignal`, el arma no tiene `:Activate()`, no hay `VirtualInputManager` ni `mouse1click`, y el remoto no se pudo enganchar. | Revisar la consola: si faltan APIs, usar un ejecutor con `hookmetamethod`/`hookfunction` o `firesignal`; si el arma no expone `Activated`, el auto-disparo físico no es posible. |
+| `MODE: CAMERA` con `SilentAim` ON | No hay hook, no hay remoto candidato o el hook no reconoce/reescribe los argumentos. | Normal en juegos con validación de servidor o remotos con nombres no estándar; Camera Aim sigue funcionando. |
+| `TARGET: no` con enemigos cerca | Están fuera del FOV, son del mismo equipo con `Team Check`, están muertos, o `Visible Check` los tapa. | Subir `FOV`, desactivar `Team Check`/`Visible Check` para probar. |
+| No dispara con `FIRE: OK (...)` | `Auto Fire` apagado, arma recargando, `Fire Delay` alto o el arma no responde a ese método. | Activar FIRE, bajar `Fire Delay`, probar otra arma. |
+| La UI no aparece | El ejecutor no permitió `gethui`, `CoreGui` ni `PlayerGui`. | Mirar consola: `no GUI parent available...` |
+
+## Configuración
+
+- **En memoria**: `getgenv().RivalsAimbotConfig` es una tabla con las mismas claves que `Config` (`Enabled`, `AutoFire`, `SilentAim`, `VisibleCheck`, `TeamCheck`, `FOV`, `HeadChance`, `Smoothness`, `ReactionMs`, `MissChance`, `FireDelay`, `BulletSpeed`, `Hitscan`, `Priority`, `Keys`). Se lee al arrancar y se vuelve a escribir en cada cambio.
+- **Archivo**: `RivalsAimbotConfig.json` en el workspace del ejecutor (`writefile`/`readfile`/`isfile` si existen).
+- **Prioridad**: valores por defecto → archivo JSON → `getgenv().RivalsAimbotConfig` (lo que esté en `getgenv()` gana sobre el archivo). Todo se sanea: números fuera de rango se recortan, claves desconocidas se descartan.
+- **Sin sistema de archivos**: si `writefile`/`readfile` no existen, el script sigue funcionando y guarda la configuración solo en `getgenv().RivalsAimbotConfig`.
+
+Ejemplo antes de cargar el script:
+
+```lua
+getgenv().RivalsAimbotConfig = {
+    FOV = 180,
+    Smoothness = 7,
+    HeadChance = 75,
+    Priority = "Distance",
+    AutoFire = true,
+    SilentAim = true,
+}
+loadstring(game:HttpGet("https://raw.githubusercontent.com/lordsofthesea2-sudo/rivals/main/RivalsAimbot.lua"))()
+```
+
+## API de depuración
+
+```lua
+local api = getgenv().RivalsAimbot
+-- api.Version  -> "3.0.0"
+-- api.Config   -> tabla de configuración en vivo
+-- api.State    -> estado en vivo
+api.Enable(true)        -- enciende/apaga el aimbot (respeta touchAim en móvil)
+api.SetSilent(true)     -- true = Silent Aim, false = Camera Aim; reengancha silent al reactivar
+api.SetAutoFire(true)   -- enciende/apaga Auto Fire
+api.Unload()            -- descarga completa (igual que PANIC)
+```
+
+Campos útiles de `api.State`: `active`, `target`, `silentSupported`, `lastModeSilent`, `camAngle`, `fireMethod`, `discoveredCount`, `touchAim`, `touchFire`, `fireWarned`.
+
+## Solución de problemas y reporte
+
+Antes de reportar, copia las líneas de consola con prefijo `[RivalsAimbot]` y el estado del footer. Sirven especialmente:
+
+- `[RivalsAimbot] v3.0.0 starting (mobile|PC)`
+- `[RivalsAimbot] executor APIs unavailable: ...`
+- `[RivalsAimbot] remote candidate: ...`
+- `[RivalsAimbot] hook installed: namecall|function (remotes=N)` / `hookfunction fallback installed on N remote methods`
+- `[RivalsAimbot] fire method: ...`
+- `[RivalsAimbot] mode: Silent Aim via ...` / `mode: Camera Aim (...)`
+- `[RivalsAimbot] firing remote used: ... via FireServer`
+- `[RivalsAimbot] firing remote was not intercepted/rewritten (...)` / `... carries no Vector3/CFrame aim arguments`
+- `[RivalsAimbot] no fire method available (...)`
+- `[RivalsAimbot] error in <tag>: ...`
+
+Incluye en el reporte: modelo de dispositivo, versión de Delta, nombre del juego/experiencia, líneas de consola y texto de las dos líneas de estado.
+
+## Límites conocidos
+
+- **Validación de servidor**: si el juego valida en servidor la posición/dirección del disparo, el Silent Aim no sirve aunque el hook se instale; el script detecta que el remoto no es reescribible y cae a Camera Aim.
+- **Sin `Activated` ni remoto reconocible**: si el arma no expone un remoto con nombre/tipo reconocible, no está dentro de la `Tool` equipada, y además fallan `firesignal`, `Activate`, `VirtualInputManager` y `mouse1click`, el auto-disparo muestra `FIRE: NO METHOD` y no dispara.
+- **`Visible Check`** está apagado por defecto; con juegos que usan partes transparentes como hitboxes o accesorios, el raycast puede dar falsos negativos (por eso nunca descarta obstáculos transparentes y sin colisión, y reintenta con el punto alternativo).
+- **`Team Check`** solo filtra cuando el juego asigna `Team` a ambos jugadores; si no, no hay forma fiable de distinguir equipos.
+- **Máximo 50 jugadores** evaluados por frame; en servidores muy poblados los jugadores sobrantes no se consideran.
+- **Configuración**: sin `writefile`/`readfile` no hay persistencia en disco; solo `getgenv().RivalsAimbotConfig` durante la sesión.
+- **No hay keybinds configurables desde la UI** en v3 (se pueden fijar en `RivalsAimbotConfig.Keys` antes de cargar).
+- El script está pensado para Rivals y experiencias con convenciones de Roblox similares; juegos con remotos ofuscados o armas totalmente del lado del servidor pueden quedar en `MODE: CAMERA` o `FIRE: NO METHOD`.
+
+## Verificación realizada
+
+- `RivalsAimbot.lua` compila limpio con el compilador de Luau (`luau-compile --null`, 0 errores).
+- Se ejecutaron 14 escenarios de prueba con un **arnés de simulación (mocks) en PC sobre el intérprete Luau**, cubriendo: móvil `360x640` con `TouchEnabled=true`; con y sin `Drawing`; con y sin `hookmetamethod`; con y sin `firesignal`; con `hookfunction`; con `VirtualInputManager`, `Activate` y `mouse1click`; sin ningún método de disparo (`FIRE: NO METHOD`); hook roto (bloqueo del remoto sintético y caída a Camera Aim); `Visible Check` con reintento y obstáculo transparente; escalado de UI y `gethui`; configuración por JSON/`getgenv()` y sin sistema de archivos; PC con hotkeys; y PANIC/restauración de hooks.
+- **No se realizó una prueba en un dispositivo real con Delta** (Android/iOS) ni contra el juego Rivals en producción. La verificación anterior es de lógica y compatibilidad de APIs simuladas; el comportamiento real de los remotos de Rivals puede variar y se refleja en la consola/estado.
