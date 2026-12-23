@@ -1,22 +1,26 @@
 --[[
-    RivalsAimbot.lua
-    Single-file Rivals aimbot: silent aim via __namecall interception, camera-aim fallback,
-    head/body shot mix, prediction, humanisation and a glassmorphism UI.
-    Executors: Synapse / Solara / Wave / Xeno style (getgenv, hookmetamethod, hookfunction,
-    firesignal, setthreadidentity, Drawing, writefile/readfile).
-    Load: loadstring(game:HttpGet("<raw url>"))()
-    Sections: SERVICES, CONFIG, STATE, UTILS, TARGETS, REMOTES, AIMBOT, HUMANIZE, UI, CONFIG IO, INIT
+    RivalsAimbot.lua  v2.0.0  (Delta Executor: Android / iOS / PC)
+    Single-file Rivals aimbot + FOV circle + ESP with mobile-first UI.
+    Entry: loadstring(game:HttpGet("<raw url>"))()
+    Sections: SERVICES, CONFIG, STATE, UTILS, TARGETS, HUMANIZE, REMOTES, AIMBOT,
+              ESP, UI, CONFIG IO, INIT.
+    No external libraries. No error()/assert() at runtime. Every callback is guarded.
 ]]
 
+local VERSION = "2.0.0"
+
 --============================== SERVICES ==============================
-local getgenvFn = (type(getgenv) == "function") and getgenv or nil
+-- Execution environment (never index an executor API without type check)
 local genv = {}
-if getgenvFn then
-    local ok, g = pcall(getgenvFn)
-    if ok and type(g) == "table" then genv = g end
+do
+    local ok, fn = pcall(function() return getgenv end)
+    if ok and type(fn) == "function" then
+        local ok2, g = pcall(fn)
+        if ok2 and type(g) == "table" then genv = g end
+    end
 end
 
-local function grabGlobal(name)
+local function rawFetch(name)
     local ok, v = pcall(function() return genv[name] end)
     if ok and v ~= nil then return v end
     ok, v = pcall(function() return _G[name] end)
@@ -26,38 +30,41 @@ local function grabGlobal(name)
     return nil
 end
 
-local clonerefFn = grabGlobal("cloneref") or grabGlobal("clonefunction")
-local hookmetamethodFn = grabGlobal("hookmetamethod")
-local hookfunctionFn = grabGlobal("hookfunction")
-local restorefunctionFn = grabGlobal("restorefunction")
-local firesignalFn = grabGlobal("firesignal")
-local newcclosureFn = grabGlobal("newcclosure")
-local setthreadidentityFn = grabGlobal("setthreadidentity")
-local gethuiFn = grabGlobal("gethui")
-local writefileFn = grabGlobal("writefile")
-local readfileFn = grabGlobal("readfile")
-local isfileFn = grabGlobal("isfile")
-local mouse1clickFn = grabGlobal("mouse1click")
-local DrawingLib = grabGlobal("Drawing")
-if DrawingLib == nil then
-    local ok, d = pcall(function() return Drawing end)
-    if ok and type(d) == "table" then DrawingLib = d end
+local API_NAMES = {
+    "getgenv", "getrenv", "gethui", "protect_gui", "hookmetamethod", "hookfunction", "restorefunction",
+    "newcclosure", "firesignal", "setthreadidentity", "getnamecallmethod", "cloneref", "writefile",
+    "readfile", "isfile", "makefolder", "listfiles", "setclipboard", "mouse1click", "mouse1press", "mouse1release",
+}
+local API = {}
+for _, name in ipairs(API_NAMES) do
+    local v = rawFetch(name)
+    if type(v) == "function" then API[name] = v end
+end
+do
+    local synLib = rawFetch("syn")
+    if type(synLib) == "table" then
+        if not API.protect_gui then
+            local ok, fn = pcall(function() return synLib.protect_gui end)
+            if ok and type(fn) == "function" then API.protect_gui = fn end
+        end
+    end
+end
+do
+    local d = rawFetch("Drawing")
+    if type(d) == "table" then
+        local ok, newFn = pcall(function() return d.new end)
+        if ok and type(newFn) == "function" then API.Drawing = d end
+    end
 end
 
-if type(setthreadidentityFn) == "function" then pcall(setthreadidentityFn, 8) end
-
-local function rawService(name)
-    local ok, s = pcall(function() return game:GetService(name) end)
-    if ok then return s end
-    return nil
-end
+if API.setthreadidentity then pcall(API.setthreadidentity, 8) end
 
 local function service(name)
-    local s = rawService(name)
-    if s == nil then return nil end
-    if type(clonerefFn) == "function" then
-        local ok, c = pcall(clonerefFn, s)
-        if ok and c ~= nil then return c end
+    local ok, s = pcall(function() return game:GetService(name) end)
+    if not ok or s == nil then return nil end
+    if API.cloneref then
+        local ok2, c = pcall(API.cloneref, s)
+        if ok2 and c ~= nil then return c end
     end
     return s
 end
@@ -70,18 +77,44 @@ local ReplicatedStorage = service("ReplicatedStorage")
 local Stats = service("Stats")
 local HttpService = service("HttpService")
 local CoreGui = service("CoreGui")
-local VirtualInputManager = service("VirtualInputManager")
+local GuiService = service("GuiService")
+local Workspace = service("Workspace") or workspace
 
-local LocalPlayer = Players and Players.LocalPlayer
+local LocalPlayer = nil
+if Players then
+    local ok, plr = pcall(function() return Players.LocalPlayer end)
+    if ok and plr ~= nil then LocalPlayer = plr end
+end
 
-local FONT = Enum.Font.Gotham
+-- Platform detection
+local IS_MOBILE = false
+local IS_TENFOOT = false
+if UserInputService then
+    local ok, t = pcall(function() return UserInputService.TouchEnabled end)
+    if ok and t == true then IS_MOBILE = true end
+end
+if GuiService then
+    local ok, r = pcall(function() return GuiService:IsTenFootInterface() end)
+    if ok and r == true then IS_TENFOOT = true end
+end
+
+-- Safe font
+local FONT = nil
 do
-    local ok, f = pcall(function() return Enum.Font.BuilderSans end)
-    if ok and f ~= nil then FONT = f end
+    local probe = { "BuilderSans", "Gotham", "SourceSansBold", "SourceSans" }
+    for _, name in ipairs(probe) do
+        local ok, f = pcall(function() return Enum.Font[name] end)
+        if ok and f ~= nil then FONT = f; break end
+    end
+    if FONT == nil then FONT = Enum.Font.SourceSans end
 end
 
 --============================== CONFIG ==============================
 local CONFIG_FILE = "RivalsAimbotConfig.json"
+local MAX_BOXES = 30
+local MAX_HIGHLIGHTS = 20
+local MAX_CANDIDATES = 50
+local MAX_NPCS = 20
 
 local DEFAULT_KEYS = {
     Toggle = "RightShift",
@@ -90,37 +123,60 @@ local DEFAULT_KEYS = {
     Panic = "End",
 }
 
+local DEFAULT_FOV = IS_MOBILE and 140 or 120
+
 local DEFAULT_CONFIG = {
     Enabled = true,
     SilentAim = true,
     AutoFire = true,
     VisibleCheck = true,
     TeamCheck = true,
-    FOV = 120,
+    FOV = DEFAULT_FOV,
     HeadChance = 65,
     Smoothness = 5,
     ReactionMs = 60,
     MissChance = 3,
     FireDelay = 0.08,
     Priority = "Crosshair",
-    FOVCircle = true,
-    TargetLine = true,
-    TargetBox = false,
-    HideVisualsWithUI = true,
+    -- FOV circle
+    ShowFOV = true,
+    FOVFollow = true,
+    FOVRadius = DEFAULT_FOV,
+    -- ESP
+    ESP = true,
+    ESPBoxes = true,
+    ESPNames = true,
+    ESPHealth = true,
+    ESPSnaplines = false,
+    ESPTargetHighlight = true,
+    ESPVisibleCheck = false,
+    ESPMaxDistance = 350,
+    ESPHz = 10,
+    EnemyColor = { 255, 70, 70 },
+    AllyColor = { 70, 180, 255 },
+    NpcColor = { 255, 190, 50 },
+    -- Mobile input
+    TouchFireZone = true,
+    TouchZone = "Corner",
+    -- Ballistics
     Hitscan = false,
     BulletSpeed = 900,
+    -- Look
     Accent = { 170, 90, 255 },
     Keys = DEFAULT_KEYS,
 }
 
--- min, max, step, precision (indexed by config key, used by sliders and sanitising)
+-- min, max, step, precision
 local RANGES = {
     FOV = { 10, 600, 1, 0 },
+    FOVRadius = { 10, 600, 1, 0 },
     HeadChance = { 0, 100, 1, 0 },
     Smoothness = { 1, 10, 1, 0 },
     ReactionMs = { 0, 250, 5, 0 },
     MissChance = { 0, 20, 0.5, 1 },
     FireDelay = { 0.02, 0.5, 0.01, 2 },
+    ESPMaxDistance = { 50, 1000, 10, 0 },
+    ESPHz = { 5, 20, 1, 0 },
     BulletSpeed = { 200, 2000, 25, 0 },
 }
 
@@ -132,21 +188,21 @@ local ACCENT_PRESETS = {
     { 255, 150, 60 },
     { 90, 235, 140 },
 }
+local ENEMY_COLOR_PRESETS = { { 255, 70, 70 }, { 255, 128, 40 }, { 235, 60, 160 }, { 200, 200, 210 }, { 170, 90, 255 } }
+local ALLY_COLOR_PRESETS = { { 70, 180, 255 }, { 80, 230, 190 }, { 150, 200, 255 }, { 220, 220, 220 }, { 120, 255, 120 } }
+local NPC_COLOR_PRESETS = { { 255, 190, 50 }, { 255, 230, 90 }, { 240, 130, 60 }, { 200, 200, 200 }, { 255, 120, 160 } }
+local TOUCH_ZONES = { "Corner", "RightHalf", "BottomHalf" }
 
 local CONFIG = {}
 
-local function deepCopy(v)
-    if type(v) ~= "table" then return v end
-    local out = {}
-    for k, val in pairs(v) do out[k] = deepCopy(val) end
-    return out
-end
+local INIT = {}
 
 --============================== STATE ==============================
 local STATE = {
-    version = "1.0.0",
+    version = VERSION,
     unloaded = false,
     active = false,
+    fatal = false,
     target = nil,
     targetUser = nil,
     candidateSince = 0,
@@ -171,22 +227,65 @@ local STATE = {
     oldNamecall = nil,
     hookedNamecall = nil,
     hookedFns = {},
-    connections = {},
-    uiDrag = false,
-    listening = nil,
+    -- connections
+    connections = {},   -- global, created once in INIT
+    uiConns = {},       -- UI-only, recreated with every UI build
+    camConn = nil,      -- ViewportSize connection on current camera
+    charConns = {},     -- connections on the local character
+    -- viewport / insets (updated by UI.updateLayout)
+    vpW = 1280,
+    vpH = 720,
+    centerX = 640,
+    centerY = 360,
+    insetL = 0,
+    insetT = 0,
+    insetR = 0,
+    insetB = 0,
+    -- timing
+    now = 0,
+    dt = 0,
+    ping = 0,
+    pingAt = 0,
+    -- UI state
     uiBuilt = false,
-    uiVisible = true,
-    minimized = false,
+    uiOpen = true,
+    uiBusy = false,
+    rebuilding = false,
+    rebuildScheduled = false,
+    rebuildReason = nil,
+    lastRebuild = -100,
+    drawMode = "frame",
+    espRunning = false,
+    listening = nil,
+    -- mobile input
+    touchAim = false,
+    touchFire = true,
+    zoneInputs = {},
+    zoneCount = 0,
+    -- tools / firing
+    toolDirty = true,
     currentTool = nil,
     lastTool = nil,
-    drawingFallback = false,
-    pulse = 0,
+    fireWarned = false,
+    -- overlays
+    fovDirty = true,
+    espDirty = true,
 }
 
-local UI = {}          -- filled by the UI section
-local CONFIG_IO = {}   -- filled by the CONFIG IO section
-
+local UI = {}
+local CONFIG_IO = {}
+local ESP = {}
 --============================== UTILS ==============================
+local Theme = {
+    accent = Color3.fromRGB(170, 90, 255),
+    accentLight = Color3.fromRGB(215, 190, 255),
+    accentDim = Color3.fromRGB(70, 40, 110),
+    enemy = Color3.fromRGB(255, 70, 70),
+    ally = Color3.fromRGB(70, 180, 255),
+    npc = Color3.fromRGB(255, 190, 50),
+    panel = Color3.fromRGB(18, 18, 24),
+}
+
 local function clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
@@ -205,42 +304,32 @@ local function mixColor(c1, c2, t)
     return Color3.new(lerp(c1.R, c2.R, t), lerp(c1.G, c2.G, t), lerp(c1.B, c2.B, t))
 end
 
-local function color3FromTable(t)
-    if type(t) ~= "table" then return Color3.fromRGB(170, 90, 255) end
-    return Color3.fromRGB(clamp(math.floor(t[1] or 170), 0, 255), clamp(math.floor(t[2] or 90), 0, 255), clamp(math.floor(t[3] or 255), 0, 255))
+local function color3FromTable(t, fallback)
+    if type(t) ~= "table" then return fallback end
+    return Color3.fromRGB(clamp(math.floor(t[1] or 255), 0, 255), clamp(math.floor(t[2] or 255), 0, 255), clamp(math.floor(t[3] or 255), 0, 255))
 end
 
-local function getPingSeconds()
-    local ok, v = pcall(function()
-        local net = Stats and Stats:FindFirstChild("Network")
-        local item = net and net:FindFirstChild("ServerStatsItem")
-        local ping = item and item:FindFirstChild("Data Ping")
-        if ping then return ping:GetValue() end
-        return 0
-    end)
-    if not ok or type(v) ~= "number" then return 0 end
-    return clamp(v / 1000, 0, 0.35)
+local function refreshColors()
+    local a = color3FromTable(CONFIG.Accent, Color3.fromRGB(170, 90, 255))
+    Theme.accent = a
+    Theme.accentLight = mixColor(a, Color3.new(1, 1, 1), 0.45)
+    Theme.accentDim = mixColor(a, Color3.new(0, 0, 0), 0.55)
+    Theme.enemy = color3FromTable(CONFIG.EnemyColor, Color3.fromRGB(255, 70, 70))
+    Theme.ally = color3FromTable(CONFIG.AllyColor, Color3.fromRGB(70, 180, 255))
+    Theme.npc = color3FromTable(CONFIG.NpcColor, Color3.fromRGB(255, 190, 50))
 end
 
-local function tween(obj, props, duration)
-    if not obj then return end
-    pcall(function()
-        local info = TweenInfo.new(duration or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-        TweenService:Create(obj, info, props):Play()
-    end)
-end
-
-local function bind(signal, fn)
-    if not signal then return nil end
-    local ok, conn = pcall(function() return signal:Connect(fn) end)
-    if ok and conn then
-        table.insert(STATE.connections, conn)
-        return conn
+-- Health bar gradient: red at 0, yellow at 50, green at 100.
+local function healthColor(pct)
+    if pct >= 0.5 then
+        local t = (pct - 0.5) * 2
+        return Color3.fromRGB(math.floor(lerp(255, 70, t)), math.floor(lerp(205, 230, t)), math.floor(lerp(60, 110, t)))
     end
-    return nil
+    local t = clamp(pct * 2, 0, 1)
+    return Color3.fromRGB(255, math.floor(lerp(60, 205, t)), math.floor(lerp(60, 60, t)))
 end
 
--- Rotate a direction vector by yaw (around world Y) and pitch. Angles in radians.
+-- Rotate a direction vector by yaw around world Y and pitch (radians).
 local function applyAngles(dir, yaw, pitch)
     local len = dir.Magnitude
     if len < 1e-6 then return dir end
@@ -253,6 +342,11 @@ local function applyAngles(dir, yaw, pitch)
     return Vector3.new(-math.sin(y) * h, math.sin(p), -math.cos(y) * h) * len
 end
 
+local function angleBetween(a, b)
+    local dot = clamp(a.Unit:Dot(b.Unit), -1, 1)
+    return math.deg(math.acos(dot))
+end
+
 local function getFullName(inst)
     local ok, name = pcall(function() return inst:GetFullName() end)
     if ok and type(name) == "string" then return name end
@@ -260,104 +354,272 @@ local function getFullName(inst)
     return (okN and n) or "?"
 end
 
-local function angleBetween(a, b)
-    local dot = clamp(a.Unit:Dot(b.Unit), -1, 1)
-    return math.deg(math.acos(dot))
+local function readPing()
+    if not Stats then return end
+    local ok, v = pcall(function()
+        local net = Stats:FindFirstChild("Network")
+        local item = net and net:FindFirstChild("ServerStatsItem")
+        local ping = item and item:FindFirstChild("Data Ping")
+        if ping then return ping:GetValue() end
+        return nil
+    end)
+    if ok and type(v) == "number" and v == v then STATE.ping = clamp(v / 1000, 0, 0.35) end
 end
 
-local Theme = {
-    accent = Color3.fromRGB(170, 90, 255),
-    accentLight = Color3.fromRGB(255, 255, 255),
-    accentDim = Color3.fromRGB(60, 30, 90),
-    text = Color3.fromRGB(240, 240, 248),
-    subtext = Color3.fromRGB(154, 154, 176),
-    muted = Color3.fromRGB(96, 96, 118),
-    panel = Color3.fromRGB(18, 18, 24),
-    danger = Color3.fromRGB(255, 96, 112),
-    ok = Color3.fromRGB(96, 240, 170),
-}
+local function deepCopy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, val in pairs(v) do out[k] = deepCopy(val) end
+    return out
+end
 
-local function refreshAccentColors()
-    local c = color3FromTable(CONFIG.Accent)
-    Theme.accent = c
-    Theme.accentLight = mixColor(c, Color3.new(1, 1, 1), 0.42)
-    Theme.accentDim = mixColor(c, Color3.new(0, 0, 0), 0.5)
+local function tween(obj, props, duration)
+    if not obj or not TweenService then return end
+    local ok = pcall(function()
+        local info = TweenInfo.new(duration or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        TweenService:Create(obj, info, props):Play()
+    end)
+    if not ok then
+        pcall(function() for k, v in pairs(props) do obj[k] = v end end)
+    end
+end
+
+-- No callback may propagate an error: every entry point goes through safe().
+local ERR_LOGGED = {}
+local function safe(tag, fn)
+    return function(...)
+        local ok, err = xpcall(fn, tostring, ...)
+        if not ok then
+            if not ERR_LOGGED[tag] then
+                ERR_LOGGED[tag] = true
+                print("[RivalsAimbot] error in " .. tostring(tag) .. ": " .. tostring(err))
+            end
+        end
+    end
+end
+
+local function logOnce(tag, line)
+    if ERR_LOGGED["log:" .. tag] then return end
+    ERR_LOGGED["log:" .. tag] = true
+    print("[RivalsAimbot] " .. tostring(line))
+end
+
+local function connect(signal, fn)
+    if signal == nil then return nil end
+    local ok, conn = pcall(function() return signal:Connect(fn) end)
+    if ok and conn ~= nil then return conn end
+    return nil
+end
+
+local function addGlobalConn(signal, tag, fn)
+    local c = connect(signal, safe(tag, fn))
+    if c then table.insert(STATE.connections, c) end
+    return c
+end
+
+local function disconnectList(list)
+    for i = #list, 1, -1 do
+        local c = list[i]
+        pcall(function() c:Disconnect() end)
+        list[i] = nil
+    end
 end
 
 --============================== TARGETS ==============================
-local function getMyCharacter()
-    local plr = LocalPlayer or (Players and Players.LocalPlayer)
-    if not plr then return nil end
-    return plr.Character
+local ESTATE = {
+    players = {},
+    records = {},
+    npcList = {},
+    npcCount = 0,
+    npcAt = -100,
+    myChar = nil,
+    myHum = nil,
+    myTeam = nil,
+    tool = nil,
+    toolDirty = true,
+    lastRefresh = -100,
+    dirty = true,
+    rayParams = nil,
+    filterList = {},
+}
+
+-- Build RaycastParams once (reused every raycast; never allocated per frame).
+local function initRayParams()
+    if ESTATE.rayParams ~= nil then return end
+    local ok, params = pcall(function() return RaycastParams.new() end)
+    if not ok or params == nil then ESTATE.filterList = {}; return end
+    local okEx = pcall(function()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.IgnoreWater = true
+    end)
+    if not okEx then
+        pcall(function()
+            params.FilterType = Enum.RaycastFilterType.Blacklist
+            params.IgnoreWater = true
+        end)
+    end
+    ESTATE.rayParams = params
+    ESTATE.filterList = {}
+    pcall(function() params.FilterDescendantsInstances = ESTATE.filterList end)
 end
 
-local function isEnemy(plr, myPlayer)
-    if plr == nil or plr == myPlayer then return false end
-    if not CONFIG.TeamCheck then return true end
-    local myTeam = myPlayer and myPlayer.Team
-    if myTeam == nil then return true end -- no Teams / no local team: everyone else is fair game
-    local ok, theirTeam = pcall(function() return plr.Team end)
-    if not ok or theirTeam == nil then return false end
-    return theirTeam ~= myTeam
+local function refreshPlayerList()
+    if not Players then return end
+    local ok, list = pcall(function() return Players:GetPlayers() end)
+    if not ok or type(list) ~= "table" then return end
+    ESTATE.players = list
+    local cap = MAX_CANDIDATES + 10
+    if #ESTATE.players > cap then
+        local trimmed = {}
+        for i = 1, cap do trimmed[i] = ESTATE.players[i] end
+        ESTATE.players = trimmed
+    end
 end
 
-local function isAliveParts(plr)
-    if not plr or plr.Parent == nil then return nil end
-    local char = plr.Character
-    if not char or char.Parent == nil then return nil end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    local root = char:FindFirstChild("HumanoidRootPart")
-    if not hum or not root or not root:IsA("BasePart") then return nil end
-    local okH, hp = pcall(function() return hum.Health end)
-    if not okH or type(hp) ~= "number" or hp <= 0 then return nil end
-    local okD, dead = pcall(function() return hum:GetState() == Enum.HumanoidStateType.Dead end)
-    if okD and dead then return nil end
-    return char, hum, root
+local function refreshRecord(plr, rec)
+    local ok, char, hum, root, head, torso = pcall(function()
+        local c = plr.Character
+        if c == nil or c.Parent == nil then return nil end
+        return c, c:FindFirstChildOfClass("Humanoid"), c:FindFirstChild("HumanoidRootPart"), c:FindFirstChild("Head"), c:FindFirstChild("UpperTorso") or c:FindFirstChild("Torso")
+    end)
+    if not ok or char == nil then
+        rec.valid = false
+        rec.char = nil
+        return
+    end
+    local okV, valid = pcall(function()
+        return (hum ~= nil and root ~= nil and root:IsA("BasePart"))
+    end)
+    rec.char = char
+    rec.hum = hum
+    rec.root = root
+    rec.head = (head ~= nil and head:IsA("BasePart")) and head or nil
+    rec.torso = (torso ~= nil and torso:IsA("BasePart")) and torso or root
+    rec.valid = okV and valid == true
 end
 
-local function buildTargetRecord(plr, char, hum, root)
-    local head = char:FindFirstChild("Head")
-    if head and not head:IsA("BasePart") then head = nil end
-    local upper = char:FindFirstChild("UpperTorso")
-    if upper and not upper:IsA("BasePart") then upper = nil end
-    local torso = char:FindFirstChild("Torso")
-    if torso and not torso:IsA("BasePart") then torso = nil end
-    return {
-        player = plr,
-        character = char,
-        humanoid = hum,
-        root = root,
-        head = head,
-        upper = upper or torso,
-        torso = upper or torso or root,
-    }
+local function refreshNpcs(now)
+    ESTATE.npcAt = now
+    local list = ESTATE.npcList
+    for i = 1, ESTATE.npcCount do list[i] = nil end
+    ESTATE.npcCount = 0
+    local folder = nil
+    local okF, f = pcall(function() return Workspace:FindFirstChild("Enemies") end)
+    if okF then folder = f end
+    if folder == nil then return end
+    local okK, kids = pcall(function() return folder:GetChildren() end)
+    if not okK or type(kids) ~= "table" then return end
+    local n = 0
+    for i = 1, #kids do
+        if n >= MAX_NPCS then break end
+        local m = kids[i]
+        local okR, char, hum, root, head, torso = pcall(function()
+            if not m:IsA("Model") then return nil end
+            local h = m:FindFirstChildOfClass("Humanoid")
+            if h == nil then return nil end
+            return m, h, m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Torso"), m:FindFirstChild("Head"), m:FindFirstChild("UpperTorso") or m:FindFirstChild("Torso")
+        end)
+        if okR and char ~= nil and root ~= nil then
+            local okV, rootPart = pcall(function() return root:IsA("BasePart") end)
+            if okV and rootPart then
+                n += 1
+                local rec = list[n]
+                if rec == nil then rec = {}; list[n] = rec end
+                rec.isNpc = true
+                rec.player = nil
+                rec.char = char
+                rec.hum = hum
+                rec.root = root
+                local okH, headPart = pcall(function() return head ~= nil and head:IsA("BasePart") end)
+                rec.head = (okH and headPart) and head or nil
+                local okT, torsoPart = pcall(function() return torso ~= nil and torso:IsA("BasePart") end)
+                rec.torso = (okT and torsoPart) and torso or root
+                rec.valid = true
+                rec.health = 0
+                rec.maxHealth = 1
+            end
+        end
+    end
+    ESTATE.npcCount = n
 end
 
-local function isPointVisible(camera, target, point)
-    if not camera then return false end
+local function refreshTool()
+    ESTATE.toolDirty = false
+    local tool = nil
+    local ch = ESTATE.myChar
+    if ch ~= nil and ch.Parent ~= nil then
+        local ok, t = pcall(function() return ch:FindFirstChildOfClass("Tool") end)
+        if ok then tool = t end
+    end
+    ESTATE.tool = tool
+end
+
+-- Cached refresh (2 Hz max, or when flagged dirty by CharacterAdded/ChildAdded events).
+local function refreshAll(now, force)
+    if not force and not ESTATE.dirty and (now - ESTATE.lastRefresh) < 0.5 then return end
+    ESTATE.lastRefresh = now
+    ESTATE.dirty = false
+    local plrs = ESTATE.players
+    local records = ESTATE.records
+    for i = 1, #plrs do
+        local plr = plrs[i]
+        local rec = records[plr]
+        if rec == nil then
+            rec = { player = plr }
+            records[plr] = rec
+        end
+        if plr.Parent == nil then
+            rec.valid = false
+            rec.char = nil
+        else
+            refreshRecord(plr, rec)
+        end
+    end
+    local myChar, myHum, myTeam = nil, nil, nil
+    if LocalPlayer ~= nil then
+        local okC, c, h = pcall(function()
+            local ch = LocalPlayer.Character
+            if ch == nil then return nil end
+            return ch, ch:FindFirstChildOfClass("Humanoid")
+        end)
+        if okC then myChar, myHum = c, h end
+        local okT, team = pcall(function() return LocalPlayer.Team end)
+        if okT then myTeam = team end
+    end
+    if myChar ~= ESTATE.myChar then
+        ESTATE.myChar = myChar
+        ESTATE.toolDirty = true
+        ESTATE.filterList[1] = myChar
+        if ESTATE.rayParams ~= nil then
+            pcall(function() ESTATE.rayParams.FilterDescendantsInstances = ESTATE.filterList end)
+        end
+    end
+    ESTATE.myHum = myHum
+    ESTATE.myTeam = myTeam
+    refreshTool()
+    if now - ESTATE.npcAt > 1.0 then refreshNpcs(now) end
+end
+
+local function isLocalAlive()
+    local hum = ESTATE.myHum
+    if hum == nil or hum.Parent == nil then return false end
+    local hp = hum.Health
+    return type(hp) == "number" and hp > 0 and hp == hp
+end
+
+local function isPointVisible(camera, rec, point)
+    local params = ESTATE.rayParams
+    if params == nil then return true end
     local origin = camera.CFrame.Position
     local dir = point - origin
     if dir.Magnitude < 0.05 then return true end
-    local params = RaycastParams.new()
-    local okE = pcall(function() params.FilterType = Enum.RaycastFilterType.Exclude end)
-    if not okE then pcall(function() params.FilterType = Enum.RaycastFilterType.Blacklist end) end
-    pcall(function() params.IgnoreWater = true end)
-    local myChar = getMyCharacter()
-    local ignore = {}
-    if myChar then table.insert(ignore, myChar) end
-    pcall(function() params.FilterDescendantsInstances = ignore end)
-    local ok, result = pcall(function() return workspace:Raycast(origin, dir, params) end)
-    if not ok then return true end
-    if not result then return true end
+    local result = Workspace:Raycast(origin, dir, params)
+    if result == nil then return true end
     local inst = result.Instance
-    if not inst then return true end
-    local okT, inTarget = pcall(function() return target.character ~= nil and inst:IsDescendantOf(target.character) end)
-    if okT and inTarget then return true end
-    local okM, inMine = pcall(function() return myChar ~= nil and inst:IsDescendantOf(myChar) end)
-    if okM and inMine then return true end
-    -- thin/transparent non-colliding effects (bullet tracers, particles) do not count as cover
-    local okP, nc = pcall(function() return inst.CanCollide == false and inst.Transparency >= 0.9 end)
-    if okP and nc then return true end
+    if inst == nil then return true end
+    local ch = rec.char
+    if ch ~= nil and inst:IsDescendantOf(ch) then return true end
+    if inst.CanCollide == false and inst.Transparency >= 0.9 then return true end
     return false
 end
 
@@ -365,36 +627,35 @@ end
 local function chooseShotPoint(rec, forceHead)
     local headRoll = forceHead
     if headRoll == nil then headRoll = (math.random() * 100) < CONFIG.HeadChance end
-    local point
+    local head = rec.head
+    local torso = rec.torso or rec.root
+    local root = rec.root
+    local point = nil
     if headRoll then
-        if math.random() < 0.14 and rec.torso then
-            -- occasionally neck / upper chest on a "head" roll
-            local part = rec.torso
+        if math.random() < 0.14 then
+            local part = torso
             point = part.Position + Vector3.new(randRange(-0.16, 0.16), part.Size.Y * 0.36, randRange(-0.16, 0.16))
         else
-            local part = rec.head or rec.torso or rec.root
-            if part == rec.head then
-                point = part.Position + Vector3.new(randRange(-0.12, 0.12), randRange(-0.12, 0.12), randRange(-0.12, 0.12))
+            if head ~= nil and head.Parent ~= nil then
+                point = head.Position + Vector3.new(randRange(-0.12, 0.12), randRange(-0.12, 0.12), randRange(-0.12, 0.12))
             else
-                point = part.Position + Vector3.new(randRange(-0.28, 0.28), randRange(-0.12, 0.3), randRange(-0.28, 0.28))
+                point = torso.Position + Vector3.new(randRange(-0.28, 0.28), randRange(-0.12, 0.3), randRange(-0.28, 0.28))
             end
         end
     else
         if math.random() < 0.35 then
-            local part = rec.root
-            point = part.Position + Vector3.new(randRange(-0.35, 0.35), randRange(-0.4, 0.35), randRange(-0.35, 0.35))
+            point = root.Position + Vector3.new(randRange(-0.35, 0.35), randRange(-0.4, 0.35), randRange(-0.35, 0.35))
         else
-            local part = rec.torso or rec.root
-            point = part.Position + Vector3.new(randRange(-0.24, 0.24), randRange(-0.18, 0.24), randRange(-0.24, 0.24))
+            point = torso.Position + Vector3.new(randRange(-0.24, 0.24), randRange(-0.18, 0.24), randRange(-0.24, 0.24))
         end
     end
     -- never the same point twice in a row
     local tries = 0
-    while STATE.lastPoint and (point - STATE.lastPoint).Magnitude < 0.07 and tries < 6 do
+    while STATE.lastPoint ~= nil and (point - STATE.lastPoint).Magnitude < 0.07 and tries < 6 do
         point = point + Vector3.new(randRange(-0.14, 0.14), randRange(-0.14, 0.14), randRange(-0.14, 0.14))
         tries += 1
     end
-    if tries >= 6 and STATE.lastPoint then
+    if tries >= 6 and STATE.lastPoint ~= nil then
         local sx = (math.random() < 0.5) and -1 or 1
         point = point + Vector3.new(sx * randRange(0.09, 0.17), randRange(-0.1, 0.1), randRange(-0.1, 0.1))
     end
@@ -402,33 +663,31 @@ local function chooseShotPoint(rec, forceHead)
     return point, headRoll
 end
 
--- Movement prediction. Projectile: dist / BulletSpeed. Hitscan: ping/2 + 0.01.
+-- Prediction: projectile uses dist / BulletSpeed, hitscan uses ping/2 + 0.01.
 local function predictPoint(rec, point, origin)
     local t
     if CONFIG.Hitscan then
-        t = getPingSeconds() * 0.5 + 0.01
+        t = STATE.ping * 0.5 + 0.01
     else
-        local speed = math.max(1, CONFIG.BulletSpeed)
+        local speed = CONFIG.BulletSpeed
+        if speed < 1 then speed = 1 end
         t = (point - origin).Magnitude / speed
     end
     t = clamp(t, 0, 0.75)
     local root = rec.root
-    local vel = nil
-    pcall(function() vel = root.AssemblyLinearVelocity end)
-    if typeof(vel) ~= "Vector3" then
-        pcall(function() vel = root.Velocity end)
-    end
+    local vel = root.AssemblyLinearVelocity
     if typeof(vel) ~= "Vector3" then vel = Vector3.zero end
     return point + vel * t, t
 end
 
--- Full shot plan: point mix + prediction + visibility retry + MissChance deviation.
+-- Head/body mix + prediction + visibility retry + MissChance deviation.
 local function resolveAimPoint(rec, origin, camera)
-    if not rec or not rec.character or rec.character.Parent == nil then return nil end
-    if not rec.root or rec.root.Parent == nil then return nil end
+    local ch = rec.char
+    local root = rec.root
+    if ch == nil or ch.Parent == nil or root == nil or root.Parent == nil then return nil end
     local point, isHead = chooseShotPoint(rec)
     local predicted = predictPoint(rec, point, origin)
-    if CONFIG.VisibleCheck and camera and not isPointVisible(camera, rec, predicted) then
+    if CONFIG.VisibleCheck and camera ~= nil and not isPointVisible(camera, rec, predicted) then
         local altPoint = chooseShotPoint(rec, not isHead)
         local altPred = predictPoint(rec, altPoint, origin)
         if isPointVisible(camera, rec, altPred) then
@@ -437,7 +696,7 @@ local function resolveAimPoint(rec, origin, camera)
             return nil
         end
     end
-    local base = predicted -- pre-deviation point, used by camera mode to re-predict every frame
+    local base = predicted
     local delta = predicted - origin
     if delta.Magnitude < 0.05 then return nil end
     local dir = delta.Unit
@@ -457,45 +716,103 @@ local function resolveAimPoint(rec, origin, camera)
     }
 end
 
+-- FOV selection: closest to crosshair (or closest to camera with Priority = "Distance").
+-- Hot path: no RaycastParams, no Vector2, no table/string allocations; rays only when Visible Check is on.
 local function findTarget(camera, now)
-    local myPlayer = LocalPlayer or Players.LocalPlayer
-    if not myPlayer then return nil end
     local camPos = camera.CFrame.Position
-    local center = camera.ViewportSize * 0.5
-    local fov = math.max(1, CONFIG.FOV)
+    local cx, cy = STATE.centerX, STATE.centerY
+    local fov = CONFIG.FOV
+    if fov < 1 then fov = 1 end
     local byDistance = CONFIG.Priority == "Distance"
-    local stickyUser = STATE.targetUser
+    local sticky = STATE.targetUser
     local best, bestScore = nil, math.huge
-
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= myPlayer and isEnemy(plr, myPlayer) then
-            local char, hum, root = isAliveParts(plr)
-            if char then
-                local rec = buildTargetRecord(plr, char, hum, root)
-                local aimPart = rec.head or rec.torso or rec.root
-                local bodyPart = rec.torso or rec.root
-                local okP, sp = pcall(function() return camera:WorldToViewportPoint(aimPart.Position) end)
-                if okP and typeof(sp) == "Vector3" and sp.Z > 0 then
-                    local screenDist = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                    local allowed = fov
-                    if stickyUser == plr then allowed = fov * 1.25 end
-                    if screenDist <= allowed then
-                        local vis = true
-                        if CONFIG.VisibleCheck then
-                            vis = isPointVisible(camera, rec, bodyPart.Position)
+    local checked = 0
+    local doVis = CONFIG.VisibleCheck == true
+    local myTeam = ESTATE.myTeam
+    local teamCheck = CONFIG.TeamCheck == true
+    local plrs = ESTATE.players
+    local records = ESTATE.records
+    local n = #plrs
+    if n > MAX_CANDIDATES then n = MAX_CANDIDATES end
+    for i = 1, n do
+        local plr = plrs[i]
+        local rec = records[plr]
+        if rec ~= nil and rec.valid and plr ~= LocalPlayer then
+            local ch = rec.char
+            local root = rec.root
+            local hum = rec.hum
+            if ch ~= nil and ch.Parent ~= nil and root ~= nil and root.Parent ~= nil and hum ~= nil and hum.Parent ~= nil and hum.Health > 0 then
+                local okTeam = true
+                if teamCheck and myTeam ~= nil then
+                    if plr.Team == myTeam then okTeam = false end
+                end
+                if okTeam then
+                    checked += 1
+                    if checked > MAX_CANDIDATES then break end
+                    local aimPart = rec.head or rec.torso or root
+                    local sp = camera:WorldToViewportPoint(aimPart.Position)
+                    if sp.Z > 0 then
+                        local dx, dy = sp.X - cx, sp.Y - cy
+                        local d2 = dx * dx + dy * dy
+                        local allowed = fov
+                        if sticky == plr then allowed = fov * 1.25 end
+                        if d2 <= allowed * allowed then
+                            local bodyPart = rec.torso or root
+                            local visible = true
+                            if doVis then visible = isPointVisible(camera, rec, bodyPart.Position) end
+                            if visible then
+                                local score
+                                if byDistance then
+                                    local p = bodyPart.Position
+                                    local vx, vy, vz = p.X - camPos.X, p.Y - camPos.Y, p.Z - camPos.Z
+                                    score = vx * vx + vy * vy + vz * vz
+                                else
+                                    score = d2
+                                end
+                                if sticky == plr then score = score * 0.72 end
+                                if score < bestScore then
+                                    bestScore = score
+                                    best = rec
+                                end
+                            end
                         end
-                        if vis then
+                    end
+                end
+            end
+        end
+    end
+    -- NPCs from Workspace.Enemies (optional folder)
+    local npcs = ESTATE.npcList
+    local npcN = ESTATE.npcCount
+    if npcN > 0 then
+        for i = 1, npcN do
+            if checked >= MAX_CANDIDATES then break end
+            local rec = npcs[i]
+            local ch = rec.char
+            local root = rec.root
+            local hum = rec.hum
+            if ch ~= nil and ch.Parent ~= nil and root ~= nil and root.Parent ~= nil and hum ~= nil and hum.Parent ~= nil and hum.Health > 0 then
+                checked += 1
+                local aimPart = rec.head or rec.torso or root
+                local sp = camera:WorldToViewportPoint(aimPart.Position)
+                if sp.Z > 0 then
+                    local dx, dy = sp.X - cx, sp.Y - cy
+                    local d2 = dx * dx + dy * dy
+                    if d2 <= fov * fov then
+                        local bodyPart = rec.torso or root
+                        local visible = true
+                        if doVis then visible = isPointVisible(camera, rec, bodyPart.Position) end
+                        if visible then
                             local score
                             if byDistance then
-                                score = (bodyPart.Position - camPos).Magnitude
+                                local p = bodyPart.Position
+                                local vx, vy, vz = p.X - camPos.X, p.Y - camPos.Y, p.Z - camPos.Z
+                                score = vx * vx + vy * vy + vz * vz
                             else
-                                score = screenDist
+                                score = d2
                             end
-                            if stickyUser == plr then score = score * 0.72 end
                             if score < bestScore then
                                 bestScore = score
-                                rec.screenPos = Vector2.new(sp.X, sp.Y)
-                                rec.screenDist = screenDist
                                 best = rec
                             end
                         end
@@ -507,10 +824,10 @@ local function findTarget(camera, now)
     return best
 end
 
--- ReactionTime gate: a new target becomes locked only after ReactionMs on the same player.
+-- ReactionTime gate: a new player becomes the locked target only after ReactionMs on the same player.
 local function updateTarget(camera, now)
     local rec = findTarget(camera, now)
-    if not rec then
+    if rec == nil then
         STATE.target = nil
         STATE.targetUser = nil
         STATE.reactionPending = false
@@ -519,15 +836,17 @@ local function updateTarget(camera, now)
         STATE.camPointDirty = true
         return nil
     end
-    if STATE.targetUser ~= rec.player then
-        STATE.targetUser = rec.player
+    local key = rec.player or rec.char
+    if STATE.targetUser ~= key then
+        STATE.targetUser = key
         STATE.candidateSince = now
         STATE.camPoint = nil
         STATE.camBase = nil
         STATE.camPointDirty = true
     end
-    local reaction = math.max(0, CONFIG.ReactionMs) / 1000
-    if reaction > 0 and (now - STATE.candidateSince) < reaction then
+    local reaction = CONFIG.ReactionMs
+    if reaction < 0 then reaction = 0 end
+    if reaction > 0 and (now - STATE.candidateSince) < (reaction / 1000) then
         STATE.target = nil
         STATE.reactionPending = true
         return nil
@@ -538,15 +857,17 @@ local function updateTarget(camera, now)
 end
 
 --============================== HUMANIZE ==============================
+-- Smoothness 1 = snappy (~34/s), 10 = slow silky follow (~6/s), eased with smoothstep.
 local function aimAlpha(dt)
-    local s = clamp(CONFIG.Smoothness, 1, 10)
-    local k = lerp(34, 6, (s - 1) / 9) -- 1 = snappy, 10 = slow silky follow
+    local s = CONFIG.Smoothness
+    if s < 1 then s = 1 elseif s > 10 then s = 10 end
+    local k = lerp(34, 6, (s - 1) / 9)
     local a = 1 - math.exp(-k * math.max(0, dt))
     a = clamp(a, 0, 1)
-    return a * a * (3 - 2 * a) -- smoothstep easing
+    return a * a * (3 - 2 * a)
 end
 
--- Small constant hand tremor for camera mode (degrees), never enough to break the 0.5 deg fire gate.
+-- Tiny hand tremor (degrees); never enough to break the 0.5 degree fire gate.
 local function microJitter(now)
     local amp = math.rad(0.09)
     local yaw = amp * (math.sin(now * 7.3) * 0.65 + math.sin(now * 13.7 + 1.1) * 0.35)
@@ -579,7 +900,7 @@ end
 
 local scanBudget = 0
 local function scanForRemotes(container, depth, source)
-    if not container or depth > 3 or scanBudget <= 0 then return end
+    if container == nil or depth > 3 or scanBudget <= 0 then return end
     local ok, kids = pcall(function() return container:GetChildren() end)
     if not ok or type(kids) ~= "table" then return end
     for _, inst in ipairs(kids) do
@@ -606,13 +927,11 @@ local function scanForRemotes(container, depth, source)
 end
 
 local function isFireRemote(remote)
-    if not isRemoteInstance(remote) then return false end
-    if STATE.discovered[remote] then return true end
+    if STATE.discovered[remote] ~= nil then return true end
     if looksLikeShootName(remote.Name) then return true end
-    -- dynamic: any remote living under the currently equipped Tool, unless its name says otherwise
-    local myChar = getMyCharacter()
-    local tool = myChar and myChar:FindFirstChildOfClass("Tool")
-    if tool then
+    -- dynamic: any remote parented under the equipped Tool, unless its name is blocked
+    local tool = ESTATE.tool
+    if tool ~= nil then
         local okD, under = pcall(function() return remote:IsDescendantOf(tool) end)
         if okD and under then
             local ln = string.lower(tostring(remote.Name))
@@ -628,11 +947,13 @@ end
 local function detectOrigin(args, myChar, camera)
     local camPos = camera and camera.CFrame.Position or Vector3.zero
     local ref = camPos
-    if myChar then
-        local head = myChar:FindFirstChild("Head")
-        if head and head:IsA("BasePart") then ref = head.Position end
+    if myChar ~= nil then
+        local ok, head = pcall(function() return myChar:FindFirstChild("Head") end)
+        if ok and head ~= nil then
+            local ok2, hp = pcall(function() return head.Position end)
+            if ok2 and hp ~= nil then ref = hp end
+        end
     end
-    -- prefer an explicit origin Vector3 close to the player, but never a unit vector (that is a direction)
     for i = 1, args.n do
         local v = args[i]
         if typeof(v) == "Vector3" then
@@ -651,11 +972,10 @@ local function detectOrigin(args, myChar, camera)
     return camPos
 end
 
--- Rewrite aim-like arguments in place (on a copy).
--- Handles: direction Vector3 (unit or scaled small), point Vector3 (far hit position), aim CFrame.
+-- Rewrite aim-like arguments on a copy: unit direction, far impact point, aim CFrame.
 local function rewriteAimArgs(args, origin, aimDir, aimPoint)
     local newArgs = table.pack(table.unpack(args, 1, args.n))
-    local camera = workspace.CurrentCamera
+    local camera = Workspace.CurrentCamera
     local refPos = (camera and camera.CFrame.Position) or origin
     local vecCount = 0
     for i = 1, args.n do
@@ -668,7 +988,7 @@ local function rewriteAimArgs(args, origin, aimDir, aimPoint)
         local tv = typeof(v)
         if tv == "CFrame" and not replacedCF then
             local ok, nf = pcall(CFrame.lookAt, v.Position, v.Position + aimDir)
-            if ok and nf then
+            if ok and nf ~= nil then
                 newArgs[i] = nf
                 replacedCF = true
                 changed = true
@@ -680,13 +1000,13 @@ local function rewriteAimArgs(args, origin, aimDir, aimPoint)
             local isUnit = mag >= 0.85 and mag <= 1.15
             local isPoint = (not nearRef) and mag > 1.5
             if isZero then
-                -- origin marker (Vector3.zero) or unused vector: leave
+                -- zero vector: leave untouched
             elseif isUnit and not replacedDir then
                 newArgs[i] = aimDir * mag
                 replacedDir = true
                 changed = true
             elseif nearRef then
-                -- weapon/muzzle origin: leave
+                -- muzzle or origin: leave
             elseif isPoint and not replacedPoint then
                 newArgs[i] = aimPoint
                 replacedPoint = true
@@ -702,32 +1022,40 @@ local function rewriteAimArgs(args, origin, aimDir, aimPoint)
             end
         end
     end
-    if not changed then return nil, false end
-    return newArgs, true
+    if not changed then return nil end
+    return newArgs
 end
 
-local function interceptFire(remote, method, args)
+local function getMethod()
+    if API.getnamecallmethod then
+        local ok, m = pcall(API.getnamecallmethod)
+        if ok then return m end
+    end
+    return nil
+end
+
+-- Called from the namecall hook. Returns rewritten packed args, or nil to pass through unchanged.
+local function processFire(remote, method, args)
     if not CONFIG.Enabled or STATE.unloaded then return nil end
+    if not STATE.silentSupported then return nil end
     local rec = STATE.target
-    if not rec or not rec.character or rec.character.Parent == nil then return nil end
-    local okHp, hp = pcall(function() return rec.humanoid.Health end)
-    if not okHp or type(hp) ~= "number" or hp <= 0 then return nil end
+    if rec == nil then return nil end
+    local ch = rec.char
+    local hum = rec.hum
+    local root = rec.root
+    if ch == nil or ch.Parent == nil or root == nil or root.Parent == nil or hum == nil or hum.Parent == nil then return nil end
+    local hp = hum.Health
+    if type(hp) ~= "number" or hp <= 0 then return nil end
 
     local now = os.clock()
     STATE.lastInterceptAt = now
-    local myChar = getMyCharacter()
-    local tool = myChar and myChar:FindFirstChildOfClass("Tool")
-    if tool ~= STATE.lastTool then
-        STATE.lastTool = tool
-        STATE.silentSupported = true
-        STATE.noAimCalls = 0
-        STATE.lastFire = 0
-    end
+    local myChar = ESTATE.myChar
 
-    if not STATE.remoteUseLogged[remote] then
+    if STATE.remoteUseLogged[remote] == nil then
         STATE.remoteUseLogged[remote] = true
         print("[RivalsAimbot] firing remote used: " .. getFullName(remote) .. " via " .. tostring(method))
     end
+    STATE.lastShotAt = now
 
     local hasAim = false
     for i = 1, args.n do
@@ -735,8 +1063,7 @@ local function interceptFire(remote, method, args)
         if tv == "Vector3" or tv == "CFrame" then hasAim = true; break end
     end
     if not hasAim then
-        -- only trusted fire names count against silent aim; unknown tool remotes are ignored quietly
-        if STATE.discovered[remote] or looksLikeShootName(remote.Name) then
+        if STATE.discovered[remote] ~= nil or looksLikeShootName(remote.Name) then
             STATE.noAimCalls += 1
             if STATE.noAimCalls >= 2 and STATE.silentSupported then
                 STATE.silentSupported = false
@@ -747,82 +1074,108 @@ local function interceptFire(remote, method, args)
     end
     STATE.noAimCalls = 0
 
-    local camera = workspace.CurrentCamera
+    local camera = Workspace.CurrentCamera
     local origin = detectOrigin(args, myChar, camera)
     local plan = resolveAimPoint(rec, origin, camera)
-    if not plan then return nil end
-    local newArgs, changed = rewriteAimArgs(args, origin, plan.dir, plan.point)
-    if not changed then
+    if plan == nil then return nil end
+    local newArgs = rewriteAimArgs(args, origin, plan.dir, plan.point)
+    if newArgs == nil then
         if STATE.silentSupported then
             STATE.silentSupported = false
             print("[RivalsAimbot] " .. getFullName(remote) .. " arguments could not be rewritten; falling back to camera aim")
         end
         return nil
     end
-    STATE.lastShotAt = now
     return newArgs
+end
+
+-- Hook body: never raises. Intercepts FireServer / InvokeServer on firing remotes.
+local function interceptNamecall(self, args)
+    local method = getMethod()
+    if method ~= "FireServer" and method ~= "InvokeServer" then return nil end
+    if not isRemoteInstance(self) then return nil end
+    if not isFireRemote(self) then return nil end
+    return processFire(self, method, args)
+end
+
+local function makeNamecallHook()
+    local function namecallHook(self, ...)
+        if STATE.unloaded or not STATE.active or STATE.target == nil then
+            return STATE.oldNamecall(self, ...)
+        end
+        local args = table.pack(...)
+        local ok, newArgs = pcall(interceptNamecall, self, args)
+        if not ok then
+            logOnce("hook", "namecall hook error: " .. tostring(newArgs))
+            return STATE.oldNamecall(self, ...)
+        end
+        if newArgs ~= nil then
+            local ok2, r1, r2 = pcall(STATE.oldNamecall, self, table.unpack(newArgs, 1, newArgs.n))
+            if ok2 then return r1, r2 end
+            logOnce("hook-call", "hooked call failed: " .. tostring(r1))
+        end
+        return STATE.oldNamecall(self, table.unpack(args, 1, args.n))
+    end
+    if API.newcclosure then
+        local ok, wrapped = pcall(API.newcclosure, namecallHook)
+        if ok and type(wrapped) == "function" then return wrapped end
+    end
+    return namecallHook
 end
 
 local function installNamecallHook()
     if STATE.hookInstalled then return true end
-    if type(hookmetamethodFn) ~= "function" then return false end
-    if type(getnamecallmethod) ~= "function" then return false end
-
-    local function handler(self, ...)
-        if not STATE.unloaded and STATE.active and STATE.target and isRemoteInstance(self) then
-            local method = getnamecallmethod()
-            if method == "FireServer" or method == "InvokeServer" then
-                local okFire, fire = pcall(isFireRemote, self)
-                if okFire and fire then
-                    local args = table.pack(...)
-                    local okInt, newArgs = pcall(interceptFire, self, method, args)
-                    if okInt and newArgs then
-                        return STATE.oldNamecall(self, table.unpack(newArgs, 1, newArgs.n))
-                    end
-                end
-            end
-        end
-        return STATE.oldNamecall(self, ...)
-    end
-
-    local wrapped = handler
-    if type(newcclosureFn) == "function" then
-        local okW, w = pcall(newcclosureFn, handler)
-        if okW and type(w) == "function" then wrapped = w end
-    end
-
-    local ok, old = pcall(hookmetamethodFn, game, "__namecall", wrapped)
+    if not API.hookmetamethod then return false end
+    local hookFn = makeNamecallHook()
+    local ok, old = pcall(API.hookmetamethod, game, "__namecall", hookFn)
     if ok and type(old) == "function" then
         STATE.oldNamecall = old
-        STATE.hookedNamecall = wrapped
+        STATE.hookedNamecall = hookFn
         STATE.hookInstalled = true
         return true
     end
-    print("[RivalsAimbot] hookmetamethod(__namecall) failed: " .. tostring(old))
+    logOnce("hookmeta", "hookmetamethod(__namecall) failed; trying hookfunction (" .. tostring(old) .. ")")
     return false
 end
 
+local function functionHookBody(orig, self, ...)
+    if not STATE.unloaded and STATE.active and STATE.target ~= nil then
+        local args = table.pack(...)
+        local ok, newArgs = pcall(interceptNamecall, self, args)
+        if ok and newArgs ~= nil then
+            return orig(self, table.unpack(newArgs, 1, newArgs.n))
+        end
+        if not ok then logOnce("hook-fn", "hookfunction error: " .. tostring(newArgs)) end
+    end
+    return orig(self, ...)
+end
+
 local function tryHookFunction(remote, method)
+    if not API.hookfunction then return false end
     local okFn, orig = pcall(function() return remote[method] end)
     if not okFn or type(orig) ~= "function" then return false end
-    local function wrapper(self, ...)
-        if not STATE.unloaded and STATE.active and STATE.target then
+    local function wrapper(...)
+        if not STATE.unloaded and STATE.active and STATE.target ~= nil then
             local args = table.pack(...)
-            local okInt, newArgs = pcall(interceptFire, self, method, args)
-            if okInt and newArgs then
-                return orig(self, table.unpack(newArgs, 1, newArgs.n))
+            local ok, newArgs = pcall(interceptNamecall, remote, args)
+            if ok and newArgs ~= nil then
+                local ok2, r1, r2 = pcall(orig, remote, table.unpack(newArgs, 1, newArgs.n))
+                if ok2 then return r1, r2 end
+                logOnce("hook-call", "hooked call failed: " .. tostring(r1))
+                return orig(remote, table.unpack(args, 1, args.n))
             end
+            if not ok then logOnce("hook-fn", "hookfunction error: " .. tostring(newArgs)) end
         end
-        return orig(self, ...)
+        return orig(...)
     end
     local wrapped = wrapper
-    if type(newcclosureFn) == "function" then
-        local okW, w = pcall(newcclosureFn, wrapper)
+    if API.newcclosure then
+        local okW, w = pcall(API.newcclosure, wrapper)
         if okW and type(w) == "function" then wrapped = w end
     end
-    local ok, origBack = pcall(hookfunctionFn, orig, wrapped)
+    local ok, res = pcall(API.hookfunction, orig, wrapped)
     if ok then
-        table.insert(STATE.hookedFns, { orig = type(origBack) == "function" and origBack or orig, hooked = wrapped })
+        table.insert(STATE.hookedFns, { orig = type(res) == "function" and res or orig, hooked = wrapped })
         return true
     end
     return false
@@ -830,8 +1183,7 @@ end
 
 local function installHooks()
     if installNamecallHook() then return true end
-    if type(hookfunctionFn) ~= "function" then
-        print("[RivalsAimbot] no hookmetamethod/hookfunction available; silent aim disabled, camera aim only")
+    if not API.hookfunction then
         STATE.silentSupported = false
         return false
     end
@@ -845,18 +1197,53 @@ local function installHooks()
         print("[RivalsAimbot] hookfunction fallback installed on " .. tostring(count) .. " remote methods")
         return true
     end
-    print("[RivalsAimbot] hooking failed; silent aim disabled, camera aim only")
     STATE.silentSupported = false
     return false
 end
 
+local function restoreHooks()
+    if STATE.oldNamecall ~= nil then
+        pcall(function() debug.setmetamethod(game, "__namecall", STATE.oldNamecall) end)
+    end
+    if API.restorefunction then
+        for _, h in ipairs(STATE.hookedFns) do pcall(API.restorefunction, h.orig) end
+    end
+    STATE.hookedFns = {}
+    STATE.hookInstalled = false
+    STATE.oldNamecall = nil
+    STATE.hookedNamecall = nil
+end
+
+-- True only when at least one silent aim hook (namecall or per-function) is installed.
+local function hasSilentHook()
+    if STATE.hookInstalled then return true end
+    return next(STATE.hookedFns) ~= nil
+end
+
+-- Firing remote for the mobile auto-fire path: prefer one parented under the equipped Tool.
+local function getFireRemote()
+    local tool = ESTATE.tool
+    if tool ~= nil then
+        for remote in pairs(STATE.discovered) do
+            if isRemoteInstance(remote) then
+                local ok, under = pcall(function() return remote:IsDescendantOf(tool) end)
+                if ok and under then return remote end
+            end
+        end
+    end
+    for remote in pairs(STATE.discovered) do
+        if isRemoteInstance(remote) then return remote end
+    end
+    return nil
+end
+
 --============================== AIMBOT ==============================
 local function readNumberProperty(obj, name)
-    if not obj then return nil end
+    if obj == nil then return nil end
     local okA, v = pcall(function() return obj:GetAttribute(name) end)
     if okA and type(v) == "number" then return v end
     local okF, child = pcall(function() return obj:FindFirstChild(name, true) end)
-    if okF and child then
+    if okF and child ~= nil then
         local okV, cv = pcall(function()
             if child:IsA("NumberValue") or child:IsA("IntValue") then return child.Value end
             return nil
@@ -867,14 +1254,14 @@ local function readNumberProperty(obj, name)
 end
 
 local function getToolFireDelay(tool)
-    if not tool then return nil end
+    if tool == nil then return nil end
     local parents = { tool, tool.Parent }
     local names = { "FireDelay", "ShotDelay", "FireCooldown", "Cooldown", "FireRate", "FireInterval" }
     for _, obj in ipairs(parents) do
-        if obj then
+        if obj ~= nil then
             for _, name in ipairs(names) do
                 local v = readNumberProperty(obj, name)
-                if v and v > 0 then
+                if v ~= nil and v > 0 then
                     local n = string.lower(name)
                     local interval = v
                     if string.find(n, "rate", 1, true) and v > 1.5 then interval = 1 / v end
@@ -887,13 +1274,13 @@ local function getToolFireDelay(tool)
 end
 
 local function isToolReloading(tool)
-    if not tool or tool.Parent == nil then return false end
+    if tool == nil or tool.Parent == nil then return false end
     local okE, enabled = pcall(function() return tool.Enabled end)
     if okE and enabled == false then return true end
-    local myPlayer = LocalPlayer or Players.LocalPlayer
-    local targets = { tool, tool.Parent, myPlayer, myPlayer and myPlayer.Character }
+    local myPlayer = LocalPlayer
+    local targets = { tool, tool.Parent, myPlayer, ESTATE.myChar }
     for _, obj in ipairs(targets) do
-        if obj then
+        if obj ~= nil then
             for _, attr in ipairs({ "Reloading", "IsReloading", "Reload", "ReloadingActive" }) do
                 local okA, v = pcall(function() return obj:GetAttribute(attr) end)
                 if okA and v ~= nil and (v == true or (type(v) == "number" and v > 0)) then return true end
@@ -930,103 +1317,161 @@ local function isToolReloading(tool)
     return false
 end
 
-local function fireInput(tool)
-    -- 1) VirtualInputManager click at the left edge (clear of the centered window)
-    local vim = VirtualInputManager
-    if vim then
-        local cam = workspace.CurrentCamera
+-- PC firing: virtual mouse click at the left edge, then legacy mouse1click, firesignal, Tool:Activate.
+local function fireInputPc(tool)
+    local vim = rawFetch("VirtualInputManager")
+    if type(vim) ~= "table" and type(vim) ~= "userdata" then
+        local okS, s = pcall(function() return game:GetService("VirtualInputManager") end)
+        if okS then vim = s end
+    end
+    if vim ~= nil then
+        local cam = Workspace.CurrentCamera
         local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
         local x, y = 8, math.floor(vp.Y * 0.5)
         local okD = pcall(function() vim:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
         local okU = pcall(function() vim:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
         if okD and okU then return true end
     end
-    -- 2) legacy executor click
-    if type(mouse1clickFn) == "function" then
-        local ok = pcall(mouse1clickFn)
+    if API.mouse1click then
+        local ok = pcall(API.mouse1click)
         if ok then return true end
     end
-    -- 3) fire the Tool.Activated signal handlers directly
-    if type(firesignalFn) == "function" and tool then
-        local ok = pcall(firesignalFn, tool.Activated)
+    if API.firesignal and tool ~= nil then
+        local ok = pcall(API.firesignal, tool.Activated)
         if ok then return true end
     end
-    -- 4) Tool:Activate()
-    if tool then
+    if tool ~= nil then
         local ok = pcall(function() tool:Activate() end)
         if ok then return true end
     end
     return false
 end
 
-local function autoFireTick(now, tool)
-    if not tool or tool.Parent == nil then return false end
-    if isToolReloading(tool) then return false end
-    local delay = math.max(0.01, CONFIG.FireDelay)
-    local weaponDelay = getToolFireDelay(tool)
-    if weaponDelay and weaponDelay > delay then delay = weaponDelay end
-    if now - STATE.lastFire < delay - 0.0001 then return false end
-    STATE.lastFire = now
-    local ok, fired = pcall(fireInput, tool)
-    if not ok then
-        print("[RivalsAimbot] fire input failed: " .. tostring(fired))
-        return false
+-- Mobile firing: hooked firing remote (silent) -> firesignal(Tool.Activated). Nothing else is reliable on Delta.
+local function fireInputMobile(tool)
+    if hasSilentHook() and CONFIG.SilentAim == true and STATE.silentSupported then
+        local remote = getFireRemote()
+        if remote ~= nil and STATE.target ~= nil then
+            local cam = Workspace.CurrentCamera
+            local origin = (cam and cam.CFrame.Position) or Vector3.zero
+            local look = (cam and cam.CFrame.LookVector) or Vector3.new(0, 0, -1)
+            -- the hooked __namecall turns this synthetic (origin, direction) into the real predesigned shot
+            local ok = pcall(function() remote:FireServer(origin, look) end)
+            if ok then return true end
+        end
     end
-    return fired == true
+    if API.firesignal and tool ~= nil then
+        local ok = pcall(API.firesignal, tool.Activated)
+        if ok then return true end
+    end
+    return false
 end
 
+local function warnNoFire()
+    if STATE.fireWarned then return end
+    STATE.fireWarned = true
+    if IS_MOBILE then
+        logOnce("nofire", "no mobile fire method available (no hooked firing remote / firesignal); auto-fire disabled, camera assist only")
+    else
+        logOnce("nofire", "fire input failed on every path; auto-fire disabled")
+    end
+end
+
+local function autoFireTick(now, tool)
+    if tool == nil or tool.Parent == nil then return false end
+    if STATE.fireWarned then return false end
+    if isToolReloading(tool) then return false end
+    local delay = CONFIG.FireDelay
+    if delay < 0.01 then delay = 0.01 end
+    local weaponDelay = getToolFireDelay(tool)
+    if weaponDelay ~= nil and weaponDelay > delay then delay = weaponDelay end
+    if now - STATE.lastFire < delay - 0.0001 then return false end
+    STATE.lastFire = now
+    local fired
+    if IS_MOBILE then
+        local ok, res = pcall(fireInputMobile, tool)
+        fired = ok and res == true
+        if not fired then
+            warnNoFire()
+            return false
+        end
+    else
+        local ok, res = pcall(fireInputPc, tool)
+        fired = ok and res == true
+        if not fired then
+            warnNoFire()
+            return false
+        end
+    end
+    return true
+end
+
+local function inFireZone(pos)
+    if pos == nil then return false end
+    local x, y = pos.X, pos.Y
+    local w, h = STATE.vpW, STATE.vpH
+    if x < 0 or y < 0 or x > w or y > h then return false end
+    local zone = CONFIG.TouchZone
+    if zone == "RightHalf" then return x >= w * 0.5 end
+    if zone == "BottomHalf" then return y >= h * 0.5 end
+    return x >= w * 0.55 and y >= h * 0.45
+end
+
+-- Per-frame aimbot work. No waits, no allocations of config/param objects, no yielding.
 local function onRender(dt)
     if STATE.unloaded then return end
-    local camera = workspace.CurrentCamera
-    if not camera then return end
+    local camera = Workspace.CurrentCamera
+    if camera == nil then return end
     local now = os.clock()
-    local myChar = getMyCharacter()
+    STATE.now = now
+    STATE.dt = dt
+    if now - STATE.pingAt > 0.25 then
+        STATE.pingAt = now
+        readPing()
+    end
 
-    local tool = myChar and myChar:FindFirstChildOfClass("Tool")
+    if ESTATE.toolDirty or (now - ESTATE.lastRefresh) > 0.5 then refreshAll(now, false) end
+    local tool = ESTATE.tool
     if tool ~= STATE.currentTool then
         STATE.currentTool = tool
         STATE.lastTool = tool
-        STATE.silentSupported = true
+        STATE.silentSupported = hasSilentHook()
         STATE.noAimCalls = 0
         STATE.lastFire = 0
+        STATE.fireWarned = false
         STATE.camPoint = nil
         STATE.camBase = nil
         STATE.camPointDirty = true
         STATE.camAngle = 180
     end
 
-    STATE.active = CONFIG.Enabled == true and not STATE.unloaded
+    local assistOn = CONFIG.Enabled == true
+    if IS_MOBILE and STATE.touchAim ~= true then assistOn = false end
+    if assistOn and not isLocalAlive() then assistOn = false end
+    STATE.active = assistOn
+
     local rec = nil
-    if STATE.active and myChar then
-        local localHum = myChar:FindFirstChildOfClass("Humanoid")
-        local alive = true
-        if localHum then
-            local okH, hp = pcall(function() return localHum.Health end)
-            alive = okH and type(hp) == "number" and hp > 0
-        end
-        if alive then
-            rec = updateTarget(camera, now)
-        else
-            STATE.target = nil
-            STATE.targetUser = nil
-            STATE.camPoint = nil
-            STATE.reactionPending = false
-        end
+    if STATE.active then
+        rec = updateTarget(camera, now)
     else
         STATE.target = nil
-        if not STATE.active then STATE.targetUser = nil end
-        STATE.reactionPending = false
+        STATE.targetUser = nil
         STATE.camPoint = nil
+        STATE.camBase = nil
+        STATE.reactionPending = false
+        STATE.camPointDirty = true
     end
 
-    if rec and STATE.active then
-        local useSilent = CONFIG.SilentAim == true and STATE.silentSupported == true
+    local wantFire = false
+    if rec ~= nil and STATE.active then
+        local useSilent = CONFIG.SilentAim == true and STATE.silentSupported == true and hasSilentHook()
         if STATE.lastModeSilent ~= useSilent then
             STATE.lastModeSilent = useSilent
             STATE.camPoint = nil
             STATE.camBase = nil
             STATE.camPointDirty = true
             STATE.camAngle = 180
+            STATE.fireWarned = false
         end
         if useSilent then
             STATE.camPoint = nil
@@ -1034,9 +1479,9 @@ local function onRender(dt)
             STATE.camAngle = 0
         else
             local camPos = camera.CFrame.Position
-            if STATE.camPointDirty or not STATE.camBase then
+            if STATE.camPointDirty or STATE.camBase == nil then
                 local plan = resolveAimPoint(rec, camPos, camera)
-                if plan then
+                if plan ~= nil then
                     STATE.camBase = plan.base
                     STATE.camMissYaw = plan.missYaw or 0
                     STATE.camMissPitch = plan.missPitch or 0
@@ -1045,7 +1490,7 @@ local function onRender(dt)
                 end
                 STATE.camPointDirty = false
             end
-            if STATE.camBase then
+            if STATE.camBase ~= nil then
                 local predicted = predictPoint(rec, STATE.camBase, camPos)
                 local delta = predicted - camPos
                 if delta.Magnitude > 0.05 then
@@ -1069,12 +1514,17 @@ local function onRender(dt)
             end
         end
 
-        if CONFIG.AutoFire and not STATE.uiDrag then
+        wantFire = CONFIG.AutoFire == true
+        if IS_MOBILE then
+            local zoneFire = CONFIG.TouchFireZone == true and STATE.zoneCount > 0
+            wantFire = wantFire and (STATE.touchFire == true or zoneFire)
+        end
+        if wantFire and not STATE.uiBusy then
             local aligned = useSilent or (STATE.camPoint ~= nil and STATE.camAngle <= 0.5)
             if aligned then
                 local fired = autoFireTick(now, tool)
-                -- camera mode re-rolls head/body + offset on the next frame after every shot
                 if fired and not useSilent then
+                    -- camera mode re-rolls head/body + offset for the next shot
                     STATE.camPointDirty = true
                     STATE.camBase = nil
                 end
@@ -1085,31 +1535,557 @@ local function onRender(dt)
         STATE.camBase = nil
         STATE.camAngle = 180
     end
+end
 
-    if UI.updateFrame then UI.updateFrame(camera, rec, now, dt) end
+--============================== ESP ==============================
+-- 10 Hz ESP: box from the 8 corners of Model:GetBoundingBox(), name + distance, health bar, snapline.
+-- Renderer is either Drawing (preferred) or a recycled Frame pool. Never mixed, never per-frame instances.
+ESP.slots = {}
+ESP.mode = nil
+ESP.prevUsed = 0
+ESP.used = 0
+ESP.hlFolder = nil
+ESP.hlPool = {}
+ESP.hlCount = 0
+ESP.hlUsed = 0
+ESP.hlFailed = false
+ESP.wasEnabled = false
+
+local function espDrawingAvailable()
+    return API.Drawing ~= nil
+end
+
+local function espMakeDrawingSlot()
+    local d = API.Drawing
+    local okAll, slot = pcall(function()
+        local square = d.new("Square")
+        local barBg = d.new("Square")
+        local barFill = d.new("Square")
+        local name = d.new("Text")
+        local line = d.new("Line")
+        if not (square and barBg and barFill and name and line) then return nil end
+        local s = {
+            mode = "drawing", square = square, barBg = barBg, barFill = barFill, name = name, line = line,
+        }
+        square.Thickness = 1.5
+        square.Filled = false
+        square.Transparency = 0.15
+        square.Visible = false
+        barBg.Filled = true
+        barBg.Color = Color3.fromRGB(10, 10, 12)
+        barBg.Transparency = 0.35
+        barBg.Visible = false
+        barFill.Filled = true
+        barFill.Visible = false
+        name.Size = 13
+        name.Center = true
+        name.Visible = false
+        pcall(function() name.Outline = true end)
+        pcall(function() name.OutlineColor = Color3.fromRGB(0, 0, 0) end)
+        pcall(function() name.Font = 2 end)
+        line.Thickness = 1.5
+        line.Transparency = 0.45
+        line.Visible = false
+        return s
+    end)
+    return okAll and slot or nil
+end
+
+local function espRemoveSlot(slot)
+    if slot == nil then return end
+    if slot.mode == "drawing" then
+        for _, key in ipairs({ "square", "barBg", "barFill", "name", "line" }) do
+            local obj = slot[key]
+            if obj ~= nil then pcall(function() obj.Visible = false end); pcall(function() obj:Remove() end) end
+        end
+    elseif slot.mode == "frame" then
+        for _, key in ipairs({ "box", "nameLbl", "barBg", "barFill", "line" }) do
+            local obj = slot[key]
+            if obj ~= nil then pcall(function() obj:Destroy() end) end
+        end
+    end
+end
+
+local function espMakeFrameSlot(parent)
+    local function mk(className, props)
+        local ok, inst = pcall(Instance.new, className)
+        if not ok or inst == nil then return nil end
+        local target = parent
+        if props ~= nil and props.Parent ~= nil then target = props.Parent end
+        if props then
+            for k, v in pairs(props) do
+                if k ~= "Parent" then pcall(function() inst[k] = v end) end
+            end
+        end
+        if target ~= nil then pcall(function() inst.Parent = target end) end
+        return inst
+    end
+    local box = mk("Frame", {
+        BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false, Active = false, Size = UDim2.fromOffset(10, 10),
+        ZIndex = 3,
+    })
+    if box == nil then return nil end
+    local stroke = mk("UIStroke", { Parent = box, Color = Theme.enemy, Thickness = 1.5, Transparency = 0.1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+    if stroke == nil then pcall(function() box:Destroy() end); return nil end
+    local nameLbl = mk("TextLabel", {
+        Parent = box, BackgroundTransparency = 1, Font = FONT, TextSize = 13, TextColor3 = Theme.enemy, Text = "",
+        TextStrokeTransparency = 0.5, TextStrokeColor3 = Color3.fromRGB(0, 0, 0), Size = UDim2.fromOffset(160, 16),
+        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, -3), Visible = false, ZIndex = 4, Active = false,
+        TextXAlignment = Enum.TextXAlignment.Center,
+    })
+    local barBg = mk("Frame", {
+        Parent = box, BackgroundColor3 = Color3.fromRGB(10, 10, 12), BackgroundTransparency = 0.35, BorderSizePixel = 0,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.fromOffset(-6, 0), Size = UDim2.fromOffset(4, 10), Visible = false, ZIndex = 4, Active = false,
+    })
+    local barFill = mk("Frame", {
+        Parent = barBg, BackgroundColor3 = Color3.fromRGB(96, 230, 110), BorderSizePixel = 0,
+        AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0), Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 5, Active = false,
+    })
+    local line = mk("Frame", {
+        Parent = parent, BackgroundColor3 = Theme.enemy, BackgroundTransparency = 0.45, BorderSizePixel = 0,
+        Visible = false, AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(2, 10), ZIndex = 2, Active = false,
+    })
+    if nameLbl == nil or barBg == nil or barFill == nil or line == nil then
+        for _, o in ipairs({ box, nameLbl, barBg, barFill, line }) do if o ~= nil then pcall(function() o:Destroy() end) end end
+        return nil
+    end
+    return { mode = "frame", box = box, stroke = stroke, nameLbl = nameLbl, barBg = barBg, barFill = barFill, line = line }
+end
+
+-- Per-target renderer; returns true when something was drawn into the slot.
+local function renderEspTarget(camera, rec, slot, vpW, vpH, now)
+    local ch = rec.char
+    local root = rec.root
+    local hum = rec.hum
+    if ch == nil or ch.Parent == nil or root == nil or root.Parent == nil or hum == nil or hum.Parent == nil then return false end
+    local hp = hum.Health
+    if type(hp) ~= "number" or hp ~= hp or hp <= 0 then return false end
+    local maxHp = hum.MaxHealth
+    if type(maxHp) ~= "number" or maxHp ~= maxHp or maxHp <= 0 then maxHp = 100 end
+
+    local camPos = camera.CFrame.Position
+    local rp = root.Position
+    local dx, dy, dz = rp.X - camPos.X, rp.Y - camPos.Y, rp.Z - camPos.Z
+    local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if dist > CONFIG.ESPMaxDistance then return false end
+
+    local rpScreen = camera:WorldToViewportPoint(rp)
+    if rpScreen.Z <= 0 then return false end
+
+    local cf, size = ch:GetBoundingBox()
+    local hx = size.X * 0.5 + 0.2
+    local hy = size.Y * 0.5 + 0.25
+    local hz = size.Z * 0.5 + 0.2
+    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+    local front = 0
+    for i = 1, 8 do
+        local sx = ((i % 2) == 0) and hx or -hx
+        local sy = ((i % 4) < 2) and hy or -hy
+        local sz = ((i % 8) < 4) and hz or -hz
+        local wp = cf:PointToWorldSpace(Vector3.new(sx, sy, sz))
+        local p = camera:WorldToViewportPoint(wp)
+        if p.Z > 0 then
+            front += 1
+            if p.X < minX then minX = p.X end
+            if p.X > maxX then maxX = p.X end
+            if p.Y < minY then minY = p.Y end
+            if p.Y > maxY then maxY = p.Y end
+        end
+    end
+    if front == 0 or minX == math.huge then return false end
+    local w = maxX - minX
+    local h = maxY - minY
+    if w < 4 or h < 8 then return false end
+    -- onScreen: the rectangle must intersect the viewport
+    if maxX < 0 or minX > vpW or maxY < 0 or minY > vpH then return false end
+    minX = clamp(minX, -200, vpW + 200)
+    maxX = clamp(maxX, -200, vpW + 200)
+    minY = clamp(minY, -200, vpH + 200)
+    maxY = clamp(maxY, -200, vpH + 200)
+    w = maxX - minX
+    h = maxY - minY
+
+    local visible = true
+    if CONFIG.ESPVisibleCheck == true then
+        visible = isPointVisible(camera, rec, Vector3.new(rp.X, rp.Y + 0.6, rp.Z))
+    end
+
+    -- Color: NPC yellow, same team blue, everyone else red. Target gets accent tint + thicker border.
+    local baseCol
+    if rec.isNpc then
+        baseCol = Theme.npc
+    elseif ESTATE.myTeam ~= nil and rec.player ~= nil and rec.player.Team == ESTATE.myTeam then
+        baseCol = Theme.ally
+    else
+        baseCol = Theme.enemy
+    end
+    local isTarget = STATE.target ~= nil and STATE.target.char == ch and STATE.active == true
+    local col = baseCol
+    if isTarget then col = mixColor(baseCol, Theme.accent, 0.55) end
+
+    local targetCenterX = (minX + maxX) * 0.5
+    local baseY = maxY
+    local boxOn = CONFIG.ESPBoxes == true
+    local namesOn = CONFIG.ESPNames == true
+    local healthOn = CONFIG.ESPHealth == true
+    local snapOn = CONFIG.ESPSnaplines == true
+
+    if slot.mode == "drawing" then
+        local sq = slot.square
+        if boxOn then
+            sq.Visible = true
+            sq.Color = col
+            sq.Position = Vector2.new(minX, minY)
+            sq.Size = Vector2.new(w, h)
+            sq.Thickness = isTarget and 3 or 1.5
+            sq.Transparency = visible and 0.1 or 0.6
+        else
+            sq.Visible = false
+        end
+        if namesOn then
+            local t = slot.name
+            local fs = math.floor(clamp(15 - dist * 0.022, 9, 15) + 0.5)
+            local who = rec.isNpc and "NPC" or rec.player.Name
+            t.Visible = true
+            t.Color = col
+            t.Size = fs
+            t.Text = string.format("%s [%dm]", who, math.floor(dist + 0.5))
+            t.Position = Vector2.new(targetCenterX, minY - fs - 3)
+            t.Transparency = visible and 0 or 0.35
+        else
+            slot.name.Visible = false
+        end
+        if healthOn then
+            local bg, fill = slot.barBg, slot.barFill
+            local pct = clamp(hp / maxHp, 0, 1)
+            local bx = minX - 8
+            local barW = 4
+            local fillH = math.max(0, h * pct)
+            bg.Visible = true
+            bg.Position = Vector2.new(bx, minY)
+            bg.Size = Vector2.new(barW, h)
+            bg.Transparency = visible and 0.35 or 0.65
+            fill.Visible = pct > 0.01
+            fill.Color = healthColor(pct)
+            fill.Position = Vector2.new(bx, maxY - fillH)
+            fill.Size = Vector2.new(barW, fillH)
+            fill.Transparency = visible and 0.05 or 0.4
+        else
+            slot.barBg.Visible = false
+            slot.barFill.Visible = false
+        end
+        if snapOn then
+            local line = slot.line
+            line.Visible = true
+            line.Color = col
+            line.From = Vector2.new(vpW * 0.5, vpH)
+            line.To = Vector2.new(targetCenterX, baseY)
+            line.Transparency = visible and 0.45 or 0.75
+        else
+            slot.line.Visible = false
+        end
+        slot.square.Visible = boxOn
+        return true
+    end
+
+    -- Frame pool renderer
+    local box = slot.box
+    if boxOn then
+        box.Visible = true
+        box.Position = UDim2.fromOffset(math.floor(minX), math.floor(minY))
+        box.Size = UDim2.fromOffset(math.max(1, math.floor(w)), math.max(1, math.floor(h)))
+        slot.stroke.Color = col
+        slot.stroke.Thickness = isTarget and 3 or 1.5
+        slot.stroke.Transparency = visible and 0.1 or 0.6
+    else
+        box.Visible = false
+    end
+    local lbl = slot.nameLbl
+    if namesOn then
+        local fs = math.floor(clamp(15 - dist * 0.022, 9, 15) + 0.5)
+        local who = rec.isNpc and "NPC" or rec.player.Name
+        lbl.Visible = true
+        lbl.TextColor3 = col
+        lbl.TextSize = fs
+        lbl.Text = string.format("%s [%dm]", who, math.floor(dist + 0.5))
+        lbl.TextTransparency = visible and 0 or 0.35
+        lbl.Position = UDim2.new(0.5, 0, 0, -3)
+    else
+        lbl.Visible = false
+    end
+    local barBg, barFill = slot.barBg, slot.barFill
+    if healthOn then
+        local pct = clamp(hp / maxHp, 0, 1)
+        barBg.Visible = true
+        barBg.BackgroundTransparency = visible and 0.35 or 0.65
+        barBg.Position = UDim2.fromOffset(-6, 0)
+        barBg.Size = UDim2.fromOffset(4, math.max(1, math.floor(h)))
+        barFill.Visible = pct > 0.01
+        barFill.BackgroundColor3 = healthColor(pct)
+        barFill.Size = UDim2.fromScale(1, pct)
+        barFill.BackgroundTransparency = visible and 0.05 or 0.4
+    else
+        barBg.Visible = false
+        barFill.Visible = false
+    end
+    local line = slot.line
+    if snapOn then
+        local bx0 = vpW * 0.5
+        local by0 = vpH
+        local ddx = targetCenterX - bx0
+        local ddy = baseY - by0
+        local len = math.sqrt(ddx * ddx + ddy * ddy)
+        line.Visible = len > 1
+        -- centred on the midpoint between the bottom-centre of the viewport and the target box bottom
+        line.Position = UDim2.fromOffset(math.floor((bx0 + targetCenterX) * 0.5), math.floor((by0 + baseY) * 0.5))
+        line.Size = UDim2.fromOffset(2, math.max(1, math.floor(len + 0.5)))
+        line.Rotation = math.deg(math.atan2(ddx, -ddy))
+        line.BackgroundColor3 = col
+        line.BackgroundTransparency = visible and 0.45 or 0.75
+    else
+        line.Visible = false
+    end
+    return true
+end
+
+local function espHideSlot(slot)
+    if slot == nil then return end
+    if slot.mode == "drawing" then
+        if slot.square then slot.square.Visible = false end
+        if slot.name then slot.name.Visible = false end
+        if slot.barBg then slot.barBg.Visible = false end
+        if slot.barFill then slot.barFill.Visible = false end
+        if slot.line then slot.line.Visible = false end
+    else
+        if slot.box then slot.box.Visible = false end
+        if slot.line then slot.line.Visible = false end
+    end
+end
+
+function ESP.hideAll()
+    for i = 1, #ESP.slots do espHideSlot(ESP.slots[i]) end
+    ESP.prevUsed = 0
+    ESP.used = 0
+    if ESP.hlUsed > 0 then
+        for i = 1, ESP.hlUsed do
+            local h = ESP.hlPool[i]
+            if h ~= nil then pcall(function() h.Adornee = nil end) end
+        end
+    end
+    ESP.hlUsed = 0
+end
+
+-- (Re)build the slot pool for the current renderer. Frame slots die with the ScreenGui.
+function ESP.buildPool(mode, overlayLayer)
+    for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+    ESP.slots = {}
+    ESP.prevUsed = 0
+    ESP.used = 0
+    ESP.mode = nil
+    if mode == "drawing" and espDrawingAvailable() then
+        local okAll = true
+        for i = 1, MAX_BOXES do
+            local s = espMakeDrawingSlot()
+            if s == nil then okAll = false; break end
+            ESP.slots[i] = s
+        end
+        if okAll then
+            ESP.mode = "drawing"
+            return true
+        end
+        for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+        ESP.slots = {}
+        logOnce("draw-fallback", "Drawing ESP failed mid-setup; falling back to GUI frames")
+    end
+    if overlayLayer == nil then return false end
+    for i = 1, MAX_BOXES do
+        local s = espMakeFrameSlot(overlayLayer)
+        if s == nil then
+            logOnce("frame-esp", "GUI frame ESP pool setup failed")
+            break
+        end
+        ESP.slots[i] = s
+    end
+    ESP.mode = (#ESP.slots > 0) and "frame" or nil
+    return ESP.mode ~= nil
+end
+
+-- Highlight pool: optional, only for the current target (mobile-safe, pooled up to MAX_HIGHLIGHTS).
+function ESP.initHighlights()
+    if ESP.hlCount > 0 or ESP.hlFailed then return end
+    if not CONFIG.ESPTargetHighlight or not Workspace then return end
+    local okF, folder = pcall(function()
+        local f = Workspace:FindFirstChild("RivalsAimbot_HL")
+        if f == nil then
+            f = Instance.new("Folder")
+            f.Name = "RivalsAimbot_HL"
+            f.Parent = Workspace
+        end
+        return f
+    end)
+    if not okF or folder == nil then ESP.hlFailed = true; return end
+    ESP.hlFolder = folder
+    local made = 0
+    for i = 1, MAX_HIGHLIGHTS do
+        local okH, h = pcall(Instance.new, "Highlight")
+        if not okH or h == nil then ESP.hlFailed = true; break end
+        pcall(function()
+            h.Name = "RH" .. tostring(i)
+            h.FillColor = Theme.accent
+            h.FillTransparency = 0.72
+            h.OutlineColor = Theme.accent
+            h.OutlineTransparency = 0.1
+            h.Adornee = nil
+            h.Parent = folder
+        end)
+        made += 1
+        ESP.hlPool[made] = h
+    end
+    ESP.hlCount = made
+    if made == 0 then logOnce("highlight", "Highlight unavailable; ESP will use boxes only") end
+end
+
+function ESP.destroyHighlights()
+    for i = 1, #ESP.hlPool do
+        local h = ESP.hlPool[i]
+        if h ~= nil then pcall(function() h.Adornee = nil end); pcall(function() h:Destroy() end) end
+    end
+    ESP.hlPool = {}
+    ESP.hlCount = 0
+    ESP.hlUsed = 0
+    if ESP.hlFolder ~= nil then pcall(function() ESP.hlFolder:Destroy() end) end
+    ESP.hlFolder = nil
+end
+
+-- One ESP tick (called by the 10 Hz loop). Per-target work is guarded; a destroyed character just skips.
+function ESP.tick(now)
+    if STATE.unloaded then return end
+    local camera = Workspace.CurrentCamera
+    local enabled = CONFIG.ESP == true and camera ~= nil and (not STATE.fatal)
+    if not enabled then
+        if ESP.wasEnabled then
+            ESP.wasEnabled = false
+            ESP.hideAll()
+        end
+        return
+    end
+    ESP.wasEnabled = true
+    if ESP.mode == nil then return end
+    local vpW, vpH = STATE.vpW, STATE.vpH
+    local used = 0
+    local cap = #ESP.slots
+    if cap > MAX_BOXES then cap = MAX_BOXES end
+
+    local plrs = ESTATE.players
+    local records = ESTATE.records
+    local n = #plrs
+    if n > MAX_CANDIDATES then n = MAX_CANDIDATES end
+    for i = 1, n do
+        if used >= cap then break end
+        local plr = plrs[i]
+        if plr ~= LocalPlayer then
+            local rec = records[plr]
+            if rec ~= nil and rec.valid then
+                used += 1
+                local ok, drew = pcall(renderEspTarget, camera, rec, ESP.slots[used], vpW, vpH, now)
+                if not ok or not drew then
+                    espHideSlot(ESP.slots[used])
+                    used -= 1
+                end
+            end
+        end
+    end
+    local npcs = ESTATE.npcList
+    local npcN = ESTATE.npcCount
+    for i = 1, npcN do
+        if used >= cap then break end
+        local rec = npcs[i]
+        used += 1
+        local ok, drew = pcall(renderEspTarget, camera, rec, ESP.slots[used], vpW, vpH, now)
+        if not ok or not drew then
+            espHideSlot(ESP.slots[used])
+            used -= 1
+        end
+    end
+    for i = used + 1, ESP.prevUsed do
+        if i <= #ESP.slots then espHideSlot(ESP.slots[i]) end
+    end
+    ESP.prevUsed = used
+    ESP.used = used
+
+    -- Target-only highlight from the pool (at most 1 adornee at 10 Hz; never creates instances per tick)
+    if ESP.hlCount > 0 then
+        local want = nil
+        if CONFIG.ESPTargetHighlight and STATE.active and STATE.target ~= nil and STATE.target.char ~= nil then
+            want = STATE.target.char
+        end
+        if want ~= nil then
+            for i = 1, ESP.hlCount do
+                local h = ESP.hlPool[i]
+                if h ~= nil then pcall(function() h.Adornee = nil end) end
+            end
+            local h = ESP.hlPool[1]
+            if h ~= nil then
+                pcall(function()
+                    h.FillColor = Theme.accent
+                    h.OutlineColor = Theme.accent
+                    h.Adornee = want
+                end)
+            end
+        elseif ESP.hlUsed > 0 then
+            for i = 1, ESP.hlUsed do
+                local h = ESP.hlPool[i]
+                if h ~= nil then pcall(function() h.Adornee = nil end) end
+            end
+        end
+        ESP.hlUsed = want ~= nil and 1 or 0
+    end
 end
 
 --============================== UI ==============================
+UI.W, UI.H = 440, 700
 UI.accentBindings = {}
 UI.closePopups = {}
-UI.W, UI.H = 420, 520
-UI.controls = { toggles = {}, sliders = {}, pickers = {}, dropdowns = {} }
+UI.controls = { toggles = {}, sliders = {}, dropdowns = {}, pickers = {} }
+UI.swatches = {}
 
-local function new(className, props, children)
+local COL = {
+    card = Color3.fromRGB(26, 26, 36),
+    cardHover = Color3.fromRGB(34, 34, 48),
+    track = Color3.fromRGB(46, 46, 62),
+    text = Color3.fromRGB(240, 240, 248),
+    subtext = Color3.fromRGB(160, 160, 182),
+    muted = Color3.fromRGB(104, 104, 128),
+    white = Color3.fromRGB(255, 255, 255),
+    black = Color3.fromRGB(0, 0, 0),
+    danger = Color3.fromRGB(255, 84, 100),
+}
+
+local function uinew(className, props)
     local ok, inst = pcall(Instance.new, className)
-    if not ok or not inst then return nil end
+    if not ok or inst == nil then return nil end
     if props then
         for k, v in pairs(props) do
             if k ~= "Parent" then pcall(function() inst[k] = v end) end
         end
     end
-    if children then
-        for _, c in ipairs(children) do
-            if c then pcall(function() c.Parent = inst end) end
-        end
-    end
-    if props and props.Parent then pcall(function() inst.Parent = props.Parent end) end
+    if props and props.Parent ~= nil then pcall(function() inst.Parent = props.Parent end) end
     return inst
+end
+
+-- UI-only connection: stored in STATE.uiConns and disconnected on UI rebuild / panic.
+local function bindU(signal, tag, fn)
+    if signal == nil then return nil end
+    local c = connect(signal, safe("ui:" .. tag, fn))
+    if c then table.insert(STATE.uiConns, c) end
+    return c
+end
+
+local function bindG(signal, tag, fn)
+    if signal == nil then return nil end
+    local c = connect(signal, safe("global:" .. tag, fn))
+    if c then table.insert(STATE.connections, c) end
+    return c
 end
 
 function UI.bindAccent(fn)
@@ -1118,106 +2094,71 @@ function UI.bindAccent(fn)
 end
 
 function UI.applyAccent()
-    refreshAccentColors()
-    for _, fn in ipairs(UI.accentBindings) do pcall(fn, Theme.accent, Theme.accentLight, Theme.accentDim) end
+    refreshColors()
+    for i = 1, #UI.accentBindings do pcall(UI.accentBindings[i], Theme.accent, Theme.accentLight, Theme.accentDim, Theme.enemy, Theme.ally, Theme.npc) end
     if UI.refreshStatus then pcall(UI.refreshStatus) end
     if UI.refreshSwatches then pcall(UI.refreshSwatches) end
-    if UI.refreshVisualColors then pcall(UI.refreshVisualColors) end
+    STATE.espDirty = true
+    STATE.fovDirty = true
 end
 
-local function addHover(frame, enterProps, leaveProps)
-    if not frame then return end
-    bind(frame.MouseEnter, function() tween(frame, enterProps, 0.15) end)
-    bind(frame.MouseLeave, function() tween(frame, leaveProps, 0.15) end)
+local function addHover(frame, baseBg, baseStroke, hoverStroke)
+    bindU(frame.MouseEnter, "hover", function()
+        tween(frame, { BackgroundColor3 = COL.cardHover, BackgroundTransparency = 0.02 }, 0.12)
+        if baseStroke then tween(baseStroke, { Transparency = 0.55, Color = hoverStroke or Theme.accent }, 0.12) end
+    end)
+    bindU(frame.MouseLeave, "hover", function()
+        tween(frame, { BackgroundColor3 = baseBg, BackgroundTransparency = 0.06 }, 0.12)
+        if baseStroke then tween(baseStroke, { Transparency = 0.9, Color = COL.white }, 0.12) end
+    end)
 end
 
 function UI.sectionLabel(parent, text)
-    local lbl = new("TextLabel", {
-        Parent = parent, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 16), Font = FONT,
-        Text = text, TextSize = 10, TextColor3 = Theme.muted,
-        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Bottom,
+    local lbl = uinew("TextLabel", {
+        Parent = parent, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 22), Font = FONT,
+        Text = text, TextSize = 12, TextColor3 = COL.muted, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Bottom,
     })
-    new("UIPadding", { Parent = lbl, PaddingLeft = UDim.new(0, 2) })
+    if lbl then
+        uinew("UIPadding", { Parent = lbl, PaddingLeft = UDim.new(0, 2), PaddingBottom = UDim.new(0, 2) })
+    end
     return lbl
 end
 
-function UI.createButton(parent, opts)
-    local baseTransparency = opts.transparency or 0.94
-    local baseBg = opts.bg or Color3.fromRGB(255, 255, 255)
-    local baseStroke = opts.strokeColor or Color3.fromRGB(255, 255, 255)
-    local baseStrokeT = opts.strokeTransparency or 0.86
-    local btn = new("TextButton", {
-        Parent = parent, Size = opts.size or UDim2.new(1, 0, 0, 32), Position = opts.position or UDim2.new(0, 0, 0, 0),
-        BackgroundColor3 = baseBg, BackgroundTransparency = baseTransparency, AutoButtonColor = false,
-        Text = opts.text or "", Font = FONT, TextSize = opts.textSize or 12,
-        TextColor3 = opts.color or Theme.text, BorderSizePixel = 0, Active = true, LayoutOrder = opts.order or 0,
+-- Sliding switch. Returns { set(v), get(), card }.
+function UI.makeToggle(parent, opts)
+    local state = { value = opts.value == true }
+    local card = uinew("Frame", {
+        Parent = parent, Size = UDim2.new(1, 0, 0, 44), BackgroundColor3 = COL.card, BackgroundTransparency = 0.06,
+        BorderSizePixel = 0, Active = true,
     })
-    new("UICorner", { Parent = btn, CornerRadius = UDim.new(0, opts.radius or 8) })
-    local st = new("UIStroke", { Parent = btn, Color = baseStroke, Transparency = baseStrokeT, Thickness = 1 })
-    bind(btn.MouseEnter, function()
-        tween(btn, { BackgroundTransparency = 0.84, BackgroundColor3 = Theme.accent }, 0.15)
-        tween(st, { Color = Theme.accent, Transparency = 0.25 }, 0.15)
-    end)
-    bind(btn.MouseLeave, function()
-        tween(btn, { BackgroundTransparency = baseTransparency, BackgroundColor3 = baseBg }, 0.15)
-        tween(st, { Color = baseStroke, Transparency = baseStrokeT }, 0.15)
-    end)
-    if opts.onClick then
-        bind(btn.MouseButton1Click, function()
-            local ok, err = pcall(opts.onClick)
-            if not ok then print("[RivalsAimbot] button error: " .. tostring(err)) end
-        end)
-    end
-    return btn
-end
+    if card == nil then return { set = function() end, get = function() return state.value end } end
+    uinew("UICorner", { Parent = card, CornerRadius = UDim.new(0, 10) })
+    local stroke = uinew("UIStroke", { Parent = card, Color = COL.white, Transparency = 0.9, Thickness = 1 })
+    uinew("TextLabel", {
+        Parent = card, BackgroundTransparency = 1, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -76, 1, 0), Font = FONT,
+        Text = opts.label or "Toggle", TextSize = 14, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, Active = false,
+    })
+    local track = uinew("Frame", {
+        Parent = card, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(44, 24),
+        BackgroundColor3 = COL.track, BorderSizePixel = 0, Active = false,
+    })
+    uinew("UICorner", { Parent = track, CornerRadius = UDim.new(1, 0) })
+    local knob = uinew("Frame", {
+        Parent = track, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 2, 0.5, 0), Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = COL.white, BorderSizePixel = 0, Active = false,
+    })
+    uinew("UICorner", { Parent = knob, CornerRadius = UDim.new(1, 0) })
 
-function UI.createGrid(parent, rows)
-    local h = rows * 42 + math.max(0, rows - 1) * 8
-    local grid = new("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1, Active = false })
-    new("UIGridLayout", {
-        Parent = grid, CellSize = UDim2.new(0.5, -4, 0, 42), CellPadding = UDim2.fromOffset(8, 8),
-        FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder,
-        HorizontalAlignment = Enum.HorizontalAlignment.Left,
-    })
-    return grid
-end
-
--- Modern sliding switch on a clickable glass card. Returns { set(v), get(), card }.
-function UI.createToggle(parent, opts)
-    local card = new("Frame", {
-        Parent = parent, Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Color3.fromRGB(255, 255, 255),
-        BackgroundTransparency = 0.955, BorderSizePixel = 0, Active = true, LayoutOrder = opts.order or 0,
-    })
-    new("UICorner", { Parent = card, CornerRadius = UDim.new(0, 9) })
-    local st = new("UIStroke", { Parent = card, Color = Color3.fromRGB(255, 255, 255), Transparency = 0.9, Thickness = 1 })
-    new("TextLabel", {
-        Parent = card, BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 0), Size = UDim2.new(1, -66, 1, 0),
-        Font = FONT, Text = opts.label or "Toggle", TextSize = 13, TextColor3 = Theme.text,
-        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
-    })
-    local track = new("Frame", {
-        Parent = card, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0),
-        Size = UDim2.fromOffset(36, 18), BackgroundColor3 = Color3.fromRGB(60, 60, 78), BorderSizePixel = 0,
-    })
-    new("UICorner", { Parent = track, CornerRadius = UDim.new(1, 0) })
-    local knob = new("Frame", {
-        Parent = track, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 2, 0.5, 0),
-        Size = UDim2.fromOffset(14, 14), BackgroundColor3 = Theme.accentLight, BorderSizePixel = 0,
-    })
-    new("UICorner", { Parent = knob, CornerRadius = UDim.new(1, 0) })
-
-    local state = { value = false }
-    local offColor = Color3.fromRGB(60, 60, 78)
+    local onPos = UDim2.new(1, -22, 0.5, 0)
+    local offPos = UDim2.new(0, 2, 0.5, 0)
     local function paint(animate)
-        local onPos = UDim2.new(0, 20, 0.5, 0)
-        local offPos = UDim2.new(0, 2, 0.5, 0)
-        local bg = state.value and Theme.accent or offColor
         if animate then
-            tween(knob, { Position = state.value and onPos or offPos }, 0.15)
-            tween(track, { BackgroundColor3 = bg }, 0.15)
+            tween(knob, { Position = state.value and onPos or offPos }, 0.12)
+            tween(track, { BackgroundColor3 = state.value and Theme.accent or COL.track }, 0.12)
         else
             knob.Position = state.value and onPos or offPos
-            track.BackgroundColor3 = bg
+            track.BackgroundColor3 = state.value and Theme.accent or COL.track
         end
     end
     local function set(v, fire)
@@ -1227,74 +2168,89 @@ function UI.createToggle(parent, opts)
         paint(true)
         if changed and fire and opts.onChange then
             local ok, err = pcall(opts.onChange, v)
-            if not ok then print("[RivalsAimbot] toggle error: " .. tostring(err)) end
+            if not ok then logOnce("toggle-" .. tostring(opts.label), "toggle error: " .. tostring(err)) end
         end
     end
-    local function activate() set(not state.value, true) end
-    bind(card.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then activate() end
+    local function activate()
+        set(not state.value, true)
+    end
+    bindU(card.InputBegan, "toggle", function(input)
+        local tt = input.UserInputType
+        if tt == Enum.UserInputType.MouseButton1 or tt == Enum.UserInputType.Touch then activate() end
     end)
-    bind(track.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.Touch then activate() end
+    bindU(card.MouseEnter, "hover", function()
+        tween(card, { BackgroundColor3 = COL.cardHover, BackgroundTransparency = 0.02 }, 0.12)
+        tween(stroke, { Transparency = 0.7 }, 0.12)
     end)
-    bind(card.MouseEnter, function()
-        tween(card, { BackgroundTransparency = 0.915 }, 0.15)
-        tween(st, { Transparency = 0.78 }, 0.15)
+    bindU(card.MouseLeave, "hover", function()
+        tween(card, { BackgroundColor3 = COL.card, BackgroundTransparency = 0.06 }, 0.12)
+        tween(stroke, { Transparency = 0.9 }, 0.12)
     end)
-    bind(card.MouseLeave, function()
-        tween(card, { BackgroundTransparency = 0.955 }, 0.15)
-        tween(st, { Transparency = 0.9 }, 0.15)
-    end)
-    UI.bindAccent(function(a, l, d)
+    UI.bindAccent(function(a, l)
         knob.BackgroundColor3 = l
         if state.value then track.BackgroundColor3 = a end
     end)
-    set(opts.value == true, false)
+    paint(false)
     return { set = function(v) set(v, false) end, get = function() return state.value end, card = card }
 end
 
--- Slider with fill + round knob. opts: label, value, min, max, step, precision, format, onChange, order
-function UI.createSlider(parent, opts)
+-- Slider with fill + 28 dp round knob. Responds to mouse, touch, and touch drag.
+function UI.makeSlider(parent, opts)
     local minV, maxV = opts.min, opts.max
     local step = opts.step or 1
     local prec = opts.precision or 0
-    local row = new("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, Active = false, LayoutOrder = opts.order or 0 })
-    new("TextLabel", {
-        Parent = row, BackgroundTransparency = 1, Position = UDim2.new(0, 2, 0, 2), Size = UDim2.new(0.66, 0, 0, 16),
-        Font = FONT, Text = opts.label or "Slider", TextSize = 13, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left,
+    local value = opts.value or minV
+    local row = uinew("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, 54), BackgroundTransparency = 1, Active = false })
+    if row == nil then return { set = function() end, get = function() return value end } end
+    uinew("TextLabel", {
+        Parent = row, BackgroundTransparency = 1, Position = UDim2.fromOffset(2, 0), Size = UDim2.new(0.62, 0, 0, 22), Font = FONT,
+        Text = opts.label or "Slider", TextSize = 14, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left, Active = false,
     })
-    local valueLbl = new("TextLabel", {
-        Parent = row, BackgroundTransparency = 1, Position = UDim2.new(0.55, 0, 0, 2), Size = UDim2.new(0.45, -2, 0, 16),
-        Font = FONT, Text = "", TextSize = 12, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Right,
+    local valueLbl = uinew("TextLabel", {
+        Parent = row, BackgroundTransparency = 1, Position = UDim2.new(0.5, 0, 0, 0), Size = UDim2.new(0.5, -4, 0, 22), Font = FONT,
+        Text = "", TextSize = 14, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Right, Active = false,
     })
-    local hit = new("Frame", {
-        Parent = row, Position = UDim2.new(0, 2, 0, 25), Size = UDim2.new(1, -4, 0, 17),
-        BackgroundTransparency = 1, Active = true,
+    local hit = uinew("Frame", {
+        Parent = row, Position = UDim2.fromOffset(0, 10), Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = true,
     })
-    local track = new("Frame", {
-        Parent = hit, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, 5),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.86, BorderSizePixel = 0,
+    local track = uinew("Frame", {
+        Parent = hit, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, 6),
+        BackgroundColor3 = COL.track, BorderSizePixel = 0, Active = false,
     })
-    new("UICorner", { Parent = track, CornerRadius = UDim.new(1, 0) })
-    local fill = new("Frame", { Parent = track, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Theme.accent, BorderSizePixel = 0 })
-    new("UICorner", { Parent = fill, CornerRadius = UDim.new(1, 0) })
-    local knob = new("Frame", {
-        Parent = hit, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(12, 12),
-        BackgroundColor3 = Theme.accentLight, BorderSizePixel = 0,
+    uinew("UICorner", { Parent = track, CornerRadius = UDim.new(1, 0) })
+    local fill = uinew("Frame", { Parent = track, Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = Theme.accent, BorderSizePixel = 0, Active = false })
+    uinew("UICorner", { Parent = fill, CornerRadius = UDim.new(1, 0) })
+    local knob = uinew("Frame", {
+        Parent = hit, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.fromOffset(28, 28),
+        BackgroundColor3 = COL.white, BorderSizePixel = 0, Active = false, ZIndex = 2,
     })
-    new("UICorner", { Parent = knob, CornerRadius = UDim.new(1, 0) })
+    uinew("UICorner", { Parent = knob, CornerRadius = UDim.new(1, 0) })
+    local knobStroke = uinew("UIStroke", { Parent = knob, Color = Theme.accent, Thickness = 2, Transparency = 0.1 })
 
-    local value = minV
     local dragging = false
+    local formatted = nil
     local function formatValue(v)
-        if opts.format then return opts.format(v) end
-        return string.format("%." .. tostring(prec) .. "f", v) .. (opts.suffix or "")
+        if v == formatted then return nil end
+        formatted = v
+        local s
+        if opts.format then s = opts.format(v) else s = string.format("%." .. tostring(prec) .. "f", v) end
+        return s
     end
-    local function paint()
-        local t = (maxV > minV) and clamp((value - minV) / (maxV - minV), 0, 1) or 0
-        fill.Size = UDim2.new(t, 0, 1, 0)
-        knob.Position = UDim2.new(t, 0, 0.5, 0)
-        valueLbl.Text = formatValue(value)
+    local lastFill, lastKnob = -1, -1
+    local function paint(force)
+        local t = 0
+        if maxV > minV then t = clamp((value - minV) / (maxV - minV), 0, 1) end
+        local ti = math.floor(t * 1000 + 0.5)
+        if force or ti ~= lastFill then
+            lastFill = ti
+            fill.Size = UDim2.new(t, 0, 1, 0)
+            knob.Position = UDim2.new(t, 0, 0.5, 0)
+        end
+        if force or ti ~= lastKnob then
+            lastKnob = ti
+            local s = formatValue(value)
+            if s ~= nil then valueLbl.Text = s end
+        end
     end
     local function set(v, fire)
         local nv = tonumber(v) or minV
@@ -1308,7 +2264,7 @@ function UI.createSlider(parent, opts)
         paint()
         if changed and fire and opts.onChange then
             local ok, err = pcall(opts.onChange, value)
-            if not ok then print("[RivalsAimbot] slider error: " .. tostring(err)) end
+            if not ok then logOnce("slider-" .. tostring(opts.label), "slider error: " .. tostring(err)) end
         end
     end
     local function fromX(x)
@@ -1317,74 +2273,85 @@ function UI.createSlider(parent, opts)
         local t = clamp((x - px) / math.max(sw, 1), 0, 1)
         set(minV + (maxV - minV) * t, true)
     end
-    bind(hit.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            STATE.uiDrag = true
-            fromX(input.Position.X)
-        end
-    end)
-    bind(UserInputService.InputChanged, function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            fromX(input.Position.X)
-        end
-    end)
-    bind(UserInputService.InputEnded, function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+    local function beginDrag(input)
+        dragging = true
+        STATE.uiBusy = true
+        fromX(input.Position.X)
+    end
+    local function endDrag()
+        if dragging then
             dragging = false
-            STATE.uiDrag = false
+            STATE.uiBusy = false
         end
+    end
+    bindU(hit.InputBegan, "slider", function(input)
+        local tt = input.UserInputType
+        if tt == Enum.UserInputType.MouseButton1 or tt == Enum.UserInputType.Touch then beginDrag(input) end
     end)
-    bind(hit.MouseEnter, function() tween(track, { BackgroundTransparency = 0.76, BackgroundColor3 = Theme.accent }, 0.15) end)
-    bind(hit.MouseLeave, function()
-        if not dragging then tween(track, { BackgroundTransparency = 0.86, BackgroundColor3 = Color3.fromRGB(255, 255, 255) }, 0.15) end
+    -- Touch drag and mouse drag both arrive here.
+    bindU(UserInputService and UserInputService.TouchMoved, "slider", function(input)
+        if dragging then fromX(input.Position.X) end
     end)
-    UI.bindAccent(function(a, l, d)
+    bindU(UserInputService and UserInputService.InputChanged, "slider", function(input)
+        if not dragging then return end
+        local tt = input.UserInputType
+        if tt == Enum.UserInputType.MouseMovement or tt == Enum.UserInputType.Touch then fromX(input.Position.X) end
+    end)
+    bindU(UserInputService and UserInputService.InputEnded, "slider", function(input)
+        local tt = input.UserInputType
+        if tt == Enum.UserInputType.MouseButton1 or tt == Enum.UserInputType.Touch then endDrag() end
+    end)
+    UI.bindAccent(function(a, l)
         fill.BackgroundColor3 = a
         knob.BackgroundColor3 = l
+        knobStroke.Color = a
         valueLbl.TextColor3 = l
     end)
-    set(opts.value ~= nil and opts.value or minV, false)
+    paint()
     return { set = function(v) set(v, false) end, get = function() return value end, row = row }
 end
 
-function UI.createDropdown(parent, opts)
+function UI.makeDropdown(parent, opts)
     local options = opts.options or {}
     local value = opts.value or options[1]
-    local row = new("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, 38), BackgroundTransparency = 1, LayoutOrder = opts.order or 0 })
-    new("TextLabel", {
-        Parent = row, BackgroundTransparency = 1, Position = UDim2.new(0, 2, 0, 0), Size = UDim2.new(0.5, 0, 1, 0),
-        Font = FONT, Text = opts.label or "Option", TextSize = 13, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left,
+    local row = uinew("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Active = false })
+    if row == nil then return { set = function() end, get = function() return value end } end
+    uinew("TextLabel", {
+        Parent = row, BackgroundTransparency = 1, Position = UDim2.fromOffset(2, 0), Size = UDim2.new(0.5, 0, 1, 0), Font = FONT,
+        Text = opts.label or "Option", TextSize = 14, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left, Active = false,
     })
-    local btn = new("TextButton", {
-        Parent = row, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(140, 27),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.94, AutoButtonColor = false,
-        Text = "", BorderSizePixel = 0, Active = true,
+    local btn = uinew("TextButton", {
+        Parent = row, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(150, 44),
+        BackgroundColor3 = COL.card, BackgroundTransparency = 0.06, AutoButtonColor = false, Text = "", BorderSizePixel = 0, Active = true,
     })
-    new("UICorner", { Parent = btn, CornerRadius = UDim.new(0, 8) })
-    local st = new("UIStroke", { Parent = btn, Color = Theme.accent, Transparency = 0.7, Thickness = 1 })
-    local valLbl = new("TextLabel", {
-        Parent = btn, BackgroundTransparency = 1, Position = UDim2.new(0, 10, 0, 0), Size = UDim2.new(1, -30, 1, 0),
-        Font = FONT, Text = tostring(value), TextSize = 12, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left,
+    uinew("UICorner", { Parent = btn, CornerRadius = UDim.new(0, 10) })
+    local st = uinew("UIStroke", { Parent = btn, Color = Theme.accent, Transparency = 0.7, Thickness = 1 })
+    local valLbl = uinew("TextLabel", {
+        Parent = btn, BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -34, 1, 0), Font = FONT,
+        Text = tostring(value), TextSize = 14, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left, Active = false,
     })
-    local arrow = new("TextLabel", {
-        Parent = btn, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -9, 0.5, 0),
-        Size = UDim2.fromOffset(14, 14), Font = FONT, Text = "v", TextSize = 11, TextColor3 = Theme.subtext, TextXAlignment = Enum.TextXAlignment.Center,
+    local arrow = uinew("TextLabel", {
+        Parent = btn, BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(16, 16),
+        Font = FONT, Text = "v", TextSize = 13, TextColor3 = COL.subtext, TextXAlignment = Enum.TextXAlignment.Center, Active = false,
     })
-    local popup = new("Frame", {
-        Parent = UI.root, Visible = false, Size = UDim2.fromOffset(140, #options * 28 + 8),
-        BackgroundColor3 = Color3.fromRGB(27, 27, 36), BackgroundTransparency = 0.02, BorderSizePixel = 0, Active = true, ZIndex = 50,
+    local popup = uinew("Frame", {
+        Parent = UI.root, Visible = false, Size = UDim2.fromOffset(150, #options * 44 + 8), BackgroundColor3 = COL.card, BackgroundTransparency = 0.03,
+        BorderSizePixel = 0, Active = true, ZIndex = 60,
     })
-    new("UICorner", { Parent = popup, CornerRadius = UDim.new(0, 8) })
-    local popupStroke = new("UIStroke", { Parent = popup, Color = Theme.accent, Transparency = 0.55, Thickness = 1 })
+    uinew("UICorner", { Parent = popup, CornerRadius = UDim.new(0, 10) })
+    local popupStroke = uinew("UIStroke", { Parent = popup, Color = Theme.accent, Transparency = 0.5, Thickness = 1 })
 
     local function setOpen(open)
+        if popup == nil or btn == nil or UI.root == nil then return end
         if open then
             local rp = UI.root.AbsolutePosition
             local bp = btn.AbsolutePosition
             local bs = btn.AbsoluteSize
-            popup.Position = UDim2.fromOffset(math.floor(bp.X - rp.X), math.floor(bp.Y - rp.Y + bs.Y + 4))
-            popup.Size = UDim2.fromOffset(math.max(100, math.floor(bs.X)), #options * 28 + 8)
+            local scale = UI.lastScale or 1
+            local px = math.floor((bp.X - rp.X) / scale)
+            local py = math.floor((bp.Y - rp.Y + bs.Y + 4) / scale)
+            popup.Position = UDim2.fromOffset(px, py)
+            popup.Size = UDim2.fromOffset(math.max(150, math.floor(bs.X / scale)), #options * 44 + 8)
             popup.Visible = true
             arrow.Text = "^"
         else
@@ -1396,44 +2363,46 @@ function UI.createDropdown(parent, opts)
         value = opt
         valLbl.Text = tostring(opt)
         setOpen(false)
-        if opts.onChange then
-            local ok, err = pcall(opts.onChange, opt)
-            if not ok then print("[RivalsAimbot] dropdown error: " .. tostring(err)) end
-        end
+        if opts.onChange then pcall(opts.onChange, opt) end
     end
     for i, opt in ipairs(options) do
-        local ob = new("TextButton", {
-            Parent = popup, Position = UDim2.fromOffset(4, 4 + (i - 1) * 28), Size = UDim2.new(1, -8, 0, 27),
-            BackgroundTransparency = 1, AutoButtonColor = false, Text = tostring(opt), Font = FONT,
-            TextSize = 12, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left, Active = true,
+        local ob = uinew("TextButton", {
+            Parent = popup, Position = UDim2.fromOffset(4, 4 + (i - 1) * 44), Size = UDim2.new(1, -8, 0, 44), BackgroundColor3 = COL.card,
+            BackgroundTransparency = 0.96, AutoButtonColor = false, Text = tostring(opt), Font = FONT, TextSize = 14, TextColor3 = COL.text,
+            TextXAlignment = Enum.TextXAlignment.Left, BorderSizePixel = 0, Active = true,
         })
-        new("UIPadding", { Parent = ob, PaddingLeft = UDim.new(0, 8) })
-        new("UICorner", { Parent = ob, CornerRadius = UDim.new(0, 6) })
-        bind(ob.MouseEnter, function() tween(ob, { BackgroundTransparency = 0.9, TextColor3 = Theme.accentLight }, 0.15) end)
-        bind(ob.MouseLeave, function() tween(ob, { BackgroundTransparency = 0.97, TextColor3 = Theme.text }, 0.15) end)
-        bind(ob.MouseButton1Click, function() choose(opt) end)
+        if ob ~= nil then
+            uinew("UIPadding", { Parent = ob, PaddingLeft = UDim.new(0, 12) })
+            uinew("UICorner", { Parent = ob, CornerRadius = UDim.new(0, 8) })
+            bindU(ob.MouseButton1Click, "dropdown", function() choose(opt) end)
+            bindU(ob.MouseEnter, "hover", function() tween(ob, { BackgroundTransparency = 0.86, TextColor3 = Theme.accentLight }, 0.12) end)
+            bindU(ob.MouseLeave, "hover", function() tween(ob, { BackgroundTransparency = 0.96, TextColor3 = COL.text }, 0.12) end)
+        end
     end
-    bind(btn.MouseButton1Click, function() setOpen(not popup.Visible) end)
-    bind(btn.MouseEnter, function()
-        tween(btn, { BackgroundTransparency = 0.9 }, 0.15)
-        tween(st, { Transparency = 0.35 }, 0.15)
+    bindU(btn.MouseButton1Click, "dropdown", function() setOpen(not popup.Visible) end)
+    bindU(btn.MouseEnter, "hover", function()
+        tween(btn, { BackgroundColor3 = COL.cardHover, BackgroundTransparency = 0.02 }, 0.12)
+        tween(st, { Transparency = 0.3 }, 0.12)
     end)
-    bind(btn.MouseLeave, function()
-        tween(btn, { BackgroundTransparency = 0.94 }, 0.15)
-        tween(st, { Transparency = 0.7 }, 0.15)
+    bindU(btn.MouseLeave, "hover", function()
+        tween(btn, { BackgroundColor3 = COL.card, BackgroundTransparency = 0.06 }, 0.12)
+        tween(st, { Transparency = 0.7 }, 0.12)
     end)
-    bind(UserInputService.InputBegan, function(input)
-        if not popup.Visible then return end
-        if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
-        local pos = Vector2.new(input.Position.X, input.Position.Y)
+    bindU(UserInputService and UserInputService.InputBegan, "dropdown-wrap", function(input)
+        if popup == nil or not popup.Visible then return end
+        local tt = input.UserInputType
+        if tt ~= Enum.UserInputType.MouseButton1 and tt ~= Enum.UserInputType.Touch then return end
+        local pos = input.Position
+        if pos == nil then return end
         local function inside(g)
+            if g == nil then return false end
             local p, s = g.AbsolutePosition, g.AbsoluteSize
             return pos.X >= p.X and pos.X <= p.X + s.X and pos.Y >= p.Y and pos.Y <= p.Y + s.Y
         end
         if not inside(popup) and not inside(btn) then setOpen(false) end
     end)
     table.insert(UI.closePopups, function() setOpen(false) end)
-    UI.bindAccent(function(a, l, d)
+    UI.bindAccent(function(a, l)
         st.Color = a
         popupStroke.Color = a
         valLbl.TextColor3 = l
@@ -1450,39 +2419,37 @@ function UI.createDropdown(parent, opts)
     }
 end
 
-function UI.createKeybind(parent, opts)
+function UI.makeKeybind(parent, opts)
     local keyName = opts.value or "RightShift"
-    local row = new("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = opts.order or 0 })
-    new("TextLabel", {
-        Parent = row, BackgroundTransparency = 1, Position = UDim2.new(0, 2, 0, 0), Size = UDim2.new(0.55, 0, 1, 0),
-        Font = FONT, Text = opts.label or "Keybind", TextSize = 13, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left,
+    local row = uinew("Frame", { Parent = parent, Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Active = false })
+    if row == nil then return { set = function() end, get = function() return keyName end } end
+    uinew("TextLabel", {
+        Parent = row, BackgroundTransparency = 1, Position = UDim2.fromOffset(2, 0), Size = UDim2.new(0.5, 0, 1, 0), Font = FONT,
+        Text = opts.label or "Keybind", TextSize = 14, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left, Active = false,
     })
-    local btn = new("TextButton", {
-        Parent = row, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(130, 25),
-        BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.94, AutoButtonColor = false,
-        Text = "", BorderSizePixel = 0, Active = true,
+    local btn = uinew("TextButton", {
+        Parent = row, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(150, 44),
+        BackgroundColor3 = COL.card, BackgroundTransparency = 0.06, AutoButtonColor = false, Text = "", BorderSizePixel = 0, Active = true,
     })
-    new("UICorner", { Parent = btn, CornerRadius = UDim.new(0, 7) })
-    local st = new("UIStroke", { Parent = btn, Color = Theme.accent, Transparency = 0.7, Thickness = 1 })
-    local txt = new("TextLabel", {
-        Parent = btn, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), Font = FONT,
-        Text = keyName, TextSize = 12, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Center,
+    uinew("UICorner", { Parent = btn, CornerRadius = UDim.new(0, 10) })
+    local st = uinew("UIStroke", { Parent = btn, Color = Theme.accent, Transparency = 0.7, Thickness = 1 })
+    local txt = uinew("TextLabel", {
+        Parent = btn, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), Font = FONT, Text = keyName, TextSize = 14,
+        TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Center, Active = false,
     })
     local listening = false
     local function paint()
         if listening then
             txt.Text = "press a key..."
-            tween(st, { Color = Theme.accentLight, Transparency = 0.1 }, 0.15)
-            tween(btn, { BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.78 }, 0.15)
+            tween(st, { Color = Theme.accentLight, Transparency = 0.1 }, 0.12)
+            tween(btn, { BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.72 }, 0.12)
         else
             txt.Text = keyName
-            tween(st, { Color = Theme.accent, Transparency = 0.7 }, 0.15)
-            tween(btn, { BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.94 }, 0.15)
+            tween(st, { Color = Theme.accent, Transparency = 0.7 }, 0.12)
+            tween(btn, { BackgroundColor3 = COL.card, BackgroundTransparency = 0.06 }, 0.12)
         end
     end
-    bind(btn.MouseEnter, function() if not listening then tween(btn, { BackgroundTransparency = 0.88 }, 0.15) end end)
-    bind(btn.MouseLeave, function() if not listening then tween(btn, { BackgroundTransparency = 0.94 }, 0.15) end end)
-    bind(btn.MouseButton1Click, function()
+    bindU(btn.MouseButton1Click, "keybind", function()
         if STATE.listening and STATE.listening.cancel then pcall(STATE.listening.cancel) end
         listening = true
         STATE.listening = {
@@ -1496,15 +2463,12 @@ function UI.createKeybind(parent, opts)
                 STATE.listening = nil
                 keyName = name
                 paint()
-                if opts.onChange then
-                    local ok, err = pcall(opts.onChange, name)
-                    if not ok then print("[RivalsAimbot] keybind error: " .. tostring(err)) end
-                end
+                if opts.onChange then pcall(opts.onChange, name) end
             end,
         }
         paint()
     end)
-    UI.bindAccent(function(a, l, d)
+    UI.bindAccent(function(a, l)
         txt.TextColor3 = l
         if not listening then st.Color = a end
     end)
@@ -1512,688 +2476,1041 @@ function UI.createKeybind(parent, opts)
     return { set = function(name) keyName = name; paint() end, get = function() return keyName end, row = row }
 end
 
---============================== UI: VISUALS ==============================
-function UI.initVisuals()
-    UI.drawing = {}
-    if type(DrawingLib) == "table" and type(DrawingLib.new) == "function" then
-        local okAll = true
-        local function make(kind)
-            local ok, obj = pcall(function() return DrawingLib.new(kind) end)
-            if not ok or not obj then okAll = false; return nil end
-            table.insert(UI.drawing, obj)
-            return obj
-        end
-        local circle = make("Circle")
-        local line = make("Line")
-        local box = make("Square")
-        if okAll and circle and line and box then
-            pcall(function()
-                circle.Filled = false
-                circle.Thickness = 1.5
-                circle.Transparency = 0.82
-                circle.NumSides = 64
-                circle.Visible = false
-                line.Thickness = 1.5
-                line.Transparency = 0.72
-                line.Visible = false
-                box.Filled = false
-                box.Thickness = 1.5
-                box.Transparency = 0.85
-                box.Visible = false
-            end)
-            UI.drawCircle, UI.drawLine, UI.drawBox = circle, line, box
-            return
-        end
-        for _, obj in ipairs(UI.drawing) do pcall(function() obj:Remove() end) end
-        UI.drawing = {}
-    end
-    STATE.drawingFallback = true
-    local layer = new("Frame", { Parent = UI.gui, Name = "Overlays", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Active = false })
-    UI.overlayLayer = layer
-    local ring = new("Frame", {
-        Parent = layer, AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, BorderSizePixel = 0,
-        Size = UDim2.fromOffset(240, 240), Visible = false, Active = false,
+-- 44 dp tall rounded button; returns the TextButton and its stroke.
+function UI.makeButton(parent, opts)
+    local btn = uinew("TextButton", {
+        Parent = parent, Size = opts.size or UDim2.fromOffset(124, 44), Position = opts.position or UDim2.fromOffset(0, 0),
+        BackgroundColor3 = opts.bg or COL.card, BackgroundTransparency = 0.06, AutoButtonColor = false,
+        Text = opts.text or "", Font = FONT, TextSize = opts.textSize or 14, TextColor3 = opts.color or COL.text,
+        BorderSizePixel = 0, Active = true, AnchorPoint = opts.anchor or Vector2.new(0, 0),
     })
-    new("UICorner", { Parent = ring, CornerRadius = UDim.new(1, 0) })
-    local ringStroke = new("UIStroke", { Parent = ring, Color = Theme.accent, Thickness = 1.5, Transparency = 0.18, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
-    local line = new("Frame", {
-        Parent = layer, AnchorPoint = Vector2.new(0.5, 0), BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.3,
-        BorderSizePixel = 0, Size = UDim2.fromOffset(2, 0), Visible = false, Active = false,
+    if btn == nil then return nil, nil end
+    uinew("UICorner", { Parent = btn, CornerRadius = UDim.new(0, 10) })
+    local st = uinew("UIStroke", { Parent = btn, Color = opts.strokeColor or COL.white, Transparency = opts.strokeTransparency or 0.86, Thickness = 1 })
+    bindU(btn.MouseEnter, "button", function()
+        tween(btn, { BackgroundTransparency = 0.0, BackgroundColor3 = opts.hoverBg or Theme.accent, TextColor3 = COL.white }, 0.12)
+        tween(st, { Transparency = 0.3, Color = opts.hoverStroke or Theme.accent }, 0.12)
+    end)
+    bindU(btn.MouseLeave, "button", function()
+        tween(btn, { BackgroundTransparency = 0.06, BackgroundColor3 = opts.bg or COL.card, TextColor3 = opts.color or COL.text }, 0.12)
+        tween(st, { Transparency = opts.strokeTransparency or 0.86, Color = opts.strokeColor or COL.white }, 0.12)
+    end)
+    bindU(btn.MouseButton1Click, "button", function()
+        if opts.onClick then
+            local ok, err = pcall(opts.onClick)
+            if not ok then logOnce("button-" .. tostring(opts.text), "button error: " .. tostring(err)) end
+        end
+    end)
+    return btn, st
+end
+
+-- Small 44x44 swatch button for color presets.
+local function makeSwatch(parent, x, y, rgb, onClick, getCurrent, hasStroke)
+    local sw = uinew("TextButton", {
+        Parent = parent, Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(44, 44), BackgroundColor3 = Color3.fromRGB(rgb[1], rgb[2], rgb[3]),
+        AutoButtonColor = false, Text = "", BorderSizePixel = 0, Active = true,
     })
-    local box = new("Frame", { Parent = layer, BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromOffset(40, 60), Visible = false, Active = false })
-    new("UICorner", { Parent = box, CornerRadius = UDim.new(0, 2) })
-    local boxStroke = new("UIStroke", { Parent = box, Color = Theme.accent, Thickness = 1.5, Transparency = 0.15, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
-    UI.frameCircle, UI.frameLine, UI.frameBox = ring, line, box
+    if sw == nil then return nil end
+    uinew("UICorner", { Parent = sw, CornerRadius = UDim.new(1, 0) })
+    local st = nil
+    if hasStroke then
+        st = uinew("UIStroke", { Parent = sw, Color = COL.black, Transparency = 0.7, Thickness = 1 })
+    end
+    bindU(sw.MouseButton1Click, "swatch", function()
+        pcall(onClick)
+        UI.applyAccent()
+    end)
+    bindU(sw.MouseEnter, "swatch", function() tween(sw, { Size = UDim2.fromOffset(48, 48), Position = UDim2.fromOffset(x - 2, y - 2) }, 0.12) end)
+    bindU(sw.MouseLeave, "swatch", function() tween(sw, { Size = UDim2.fromOffset(44, 44), Position = UDim2.fromOffset(x, y) }, 0.12) end)
+    return { button = sw, stroke = st, rgb = rgb, getCurrent = getCurrent }
 end
 
-function UI.refreshVisualColors()
-    if UI.drawCircle then
-        pcall(function()
-            UI.drawCircle.Color = Theme.accent
-            UI.drawLine.Color = Theme.accent
-            UI.drawBox.Color = Theme.accent
+--============================== UI: BUILD ==============================
+function UI.resolveParent()
+    if API.gethui then
+        local ok, h = pcall(API.gethui)
+        if ok and typeof(h) == "Instance" then return h, "gethui" end
+    end
+    if CoreGui ~= nil then
+        local ok, valid = pcall(function()
+            local _ = CoreGui.ClassName
+            return CoreGui:FindFirstChild("RivalsAimbotUI") ~= nil or CoreGui ~= nil
         end)
+        if ok and valid then return CoreGui, "CoreGui" end
     end
-    if UI.frameCircle then
-        pcall(function()
-            local s = UI.frameCircle:FindFirstChildOfClass("UIStroke")
-            if s then s.Color = Theme.accent end
-        end)
+    if LocalPlayer ~= nil then
+        local ok, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+        if ok and pg ~= nil then return pg, "PlayerGui" end
     end
-    if UI.frameLine then pcall(function() UI.frameLine.BackgroundColor3 = Theme.accent end) end
-    if UI.frameBox then
-        pcall(function()
-            local s = UI.frameBox:FindFirstChildOfClass("UIStroke")
-            if s then s.Color = Theme.accent end
-        end)
-    end
-end
-
-function UI.updatePulse(now)
-    local k = 0.5 + 0.5 * math.sin(now * 4.5)
-    if UI.statusDot then
-        pcall(function() UI.statusDot.BackgroundTransparency = CONFIG.Enabled and (0.05 + k * 0.45) or 0.7 end)
-    end
-    if UI.dockDot then
-        pcall(function() UI.dockDot.BackgroundTransparency = CONFIG.Enabled and (0.05 + k * 0.45) or 0.7 end)
-    end
-end
-
--- Per-frame overlay + status refresh. Never yields.
-function UI.updateFrame(camera, rec, now, dt)
-    UI.updatePulse(now)
-    if STATE.unloaded or not UI.gui then return end
-    local vp = camera.ViewportSize
-    local center = vp * 0.5
-    local overlaysOn = (STATE.uiVisible and not STATE.minimized) or not CONFIG.HideVisualsWithUI
-    local showFov = overlaysOn and CONFIG.FOVCircle and camera ~= nil
-    local showLine = overlaysOn and CONFIG.TargetLine and rec ~= nil
-    local showBox = overlaysOn and CONFIG.TargetBox and rec ~= nil
-
-    if UI.drawCircle then
-        pcall(function()
-            UI.drawCircle.Visible = showFov
-            if showFov then
-                UI.drawCircle.Position = center
-                UI.drawCircle.Radius = CONFIG.FOV
-            end
-        end)
-    elseif UI.frameCircle then
-        local ring = UI.frameCircle
-        ring.Visible = showFov
-        if showFov then
-            ring.Position = UDim2.fromOffset(center.X, center.Y)
-            ring.Size = UDim2.fromOffset(CONFIG.FOV * 2, CONFIG.FOV * 2)
-        end
-    end
-
-    local sp = nil
-    if rec and rec.character then
-        local part = rec.head or rec.torso or rec.root
-        if part then
-            local ok, v = pcall(function() return camera:WorldToViewportPoint(part.Position) end)
-            if ok and typeof(v) == "Vector3" and v.Z > 0 then
-                sp = Vector2.new(v.X, v.Y)
-            end
-        end
-    end
-
-    if UI.drawLine then
-        pcall(function()
-            local vis = showLine and sp ~= nil
-            UI.drawLine.Visible = vis
-            if vis then
-                UI.drawLine.From = center
-                UI.drawLine.To = sp
-            end
-        end)
-    elseif UI.frameLine then
-        local line = UI.frameLine
-        local vis = showLine and sp ~= nil
-        line.Visible = vis
-        if vis then
-            local delta = sp - center
-            local len = delta.Magnitude
-            line.Position = UDim2.fromOffset(center.X, center.Y)
-            line.Size = UDim2.fromOffset(2, math.max(1, len))
-            line.Rotation = math.deg(math.atan2(delta.X, delta.Y))
-        end
-    end
-
-    local boxRect = nil
-    if rec and rec.character then
-        local head = rec.head or rec.torso or rec.root
-        local root = rec.root
-        if head and root then
-            local top = head.Position + Vector3.new(0, 1.15, 0)
-            local bottom = root.Position - Vector3.new(0, 3.0, 0)
-            local ok1, t = pcall(function() return camera:WorldToViewportPoint(top) end)
-            local ok2, b = pcall(function() return camera:WorldToViewportPoint(bottom) end)
-            if ok1 and ok2 and typeof(t) == "Vector3" and typeof(b) == "Vector3" and t.Z > 0 and b.Z > 0 then
-                local h = math.max(18, math.abs(b.Y - t.Y))
-                local w = h * 0.52
-                local cx = (t.X + b.X) * 0.5
-                boxRect = { x = cx - w * 0.5, y = math.min(t.Y, b.Y), w = w, h = h }
-            end
-        end
-    end
-    if UI.drawBox then
-        pcall(function()
-            local vis = showBox and boxRect ~= nil
-            UI.drawBox.Visible = vis
-            if vis then
-                UI.drawBox.Position = Vector2.new(boxRect.x, boxRect.y)
-                UI.drawBox.Size = Vector2.new(boxRect.w, boxRect.h)
-            end
-        end)
-    elseif UI.frameBox then
-        local box = UI.frameBox
-        local vis = showBox and boxRect ~= nil
-        box.Visible = vis
-        if vis then
-            box.Position = UDim2.fromOffset(boxRect.x, boxRect.y)
-            box.Size = UDim2.fromOffset(boxRect.w, boxRect.h)
-        end
-    end
+    return nil, "none"
 end
 
 function UI.refreshStatus()
-    local on = CONFIG.Enabled == true
+    local on = CONFIG.Enabled == true and (not IS_MOBILE or STATE.touchAim == true)
     if UI.statusPill then
-        if on then
-            tween(UI.statusPill, { BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.82 }, 0.15)
-            tween(UI.statusPillStroke, { Color = Theme.accent, Transparency = 0.15 }, 0.15)
-        else
-            tween(UI.statusPill, { BackgroundColor3 = Color3.fromRGB(44, 44, 58), BackgroundTransparency = 0.35 }, 0.15)
-            tween(UI.statusPillStroke, { Color = Color3.fromRGB(100, 100, 124), Transparency = 0.5 }, 0.15)
-        end
+        tween(UI.statusPill, { BackgroundColor3 = on and Theme.accent or COL.track, BackgroundTransparency = on and 0.8 or 0.3 }, 0.12)
     end
     if UI.statusLabel then
         UI.statusLabel.Text = on and "ON" or "OFF"
-        UI.statusLabel.TextColor3 = on and Theme.accentLight or Theme.muted
+        UI.statusLabel.TextColor3 = on and Theme.accentLight or COL.subtext
     end
     if UI.dockLabel then
         UI.dockLabel.Text = on and "ON" or "OFF"
+        UI.dockLabel.TextColor3 = on and Theme.accentLight or COL.subtext
     end
-end
-
-function UI.setVisible(v)
-    v = v ~= false and v ~= nil
-    STATE.uiVisible = v
-    if UI.gui then pcall(function() UI.gui.Enabled = v end) end
-    if not v then
-        for _, fn in ipairs(UI.closePopups) do pcall(fn) end
-        if STATE.listening and STATE.listening.cancel then pcall(STATE.listening.cancel) end
-    end
-    STATE.camPointDirty = true
-end
-
-function UI.setMinimized(v)
-    v = v == true
-    STATE.minimized = v
-    if UI.windowParts then
-        for _, part in ipairs(UI.windowParts) do
-            if part then pcall(function() part.Visible = not v end) end
+    if UI.aimBtn then
+        local a = STATE.touchAim == true
+        tween(UI.aimBtn, { BackgroundColor3 = a and Theme.accent or COL.card, BackgroundTransparency = a and 0.12 or 0.1 }, 0.12)
+        if UI.aimBtnLabel then
+            UI.aimBtnLabel.Text = a and "AIM ON" or "AIM OFF"
+            UI.aimBtnLabel.TextColor3 = a and COL.white or COL.text
         end
     end
-    if UI.dock then pcall(function() UI.dock.Visible = v end) end
-    if v then
-        for _, fn in ipairs(UI.closePopups) do pcall(fn) end
-    end
-end
-
-function UI.setConfigStatus(text)
-    if not UI.configStatus then return end
-    UI.configStatus.Text = tostring(text)
-    UI.configStatus.TextTransparency = 0
-    UI.statusToken = (UI.statusToken or 0) + 1
-    local token = UI.statusToken
-    task.delay(3.5, function()
-        if not STATE.unloaded and UI.statusToken == token and UI.configStatus then
-            tween(UI.configStatus, { TextTransparency = 0.3 }, 0.4)
+    if UI.fireBtn then
+        local f = STATE.touchFire == true
+        tween(UI.fireBtn, { BackgroundColor3 = f and Theme.accent or COL.card, BackgroundTransparency = f and 0.12 or 0.1 }, 0.12)
+        if UI.fireBtnLabel then
+            UI.fireBtnLabel.Text = f and "FIRE ON" or "FIRE OFF"
+            UI.fireBtnLabel.TextColor3 = f and COL.white or COL.text
         end
-    end)
+    end
 end
 
 function UI.refreshSwatches()
     if not UI.swatches then return end
-    local cur = CONFIG.Accent
-    for _, sw in ipairs(UI.swatches) do
-        local same = type(cur) == "table" and sw.rgb[1] == cur[1] and sw.rgb[2] == cur[2] and sw.rgb[3] == cur[3]
-        if same then
-            tween(sw.stroke, { Color = Color3.fromRGB(255, 255, 255), Transparency = 0.05 }, 0.15)
-            pcall(function() sw.stroke.Thickness = 2 end)
-        else
-            tween(sw.stroke, { Color = Color3.fromRGB(0, 0, 0), Transparency = 0.7 }, 0.15)
-            pcall(function() sw.stroke.Thickness = 1 end)
+    for _, group in ipairs(UI.swatches) do
+        local cur = group.current()
+        for _, sw in ipairs(group.items) do
+            local same = type(cur) == "table" and sw.rgb[1] == cur[1] and sw.rgb[2] == cur[2] and sw.rgb[3] == cur[3]
+            if sw.stroke ~= nil then
+                tween(sw.stroke, { Color = same and COL.white or COL.black, Transparency = same and 0.0 or 0.7 }, 0.12)
+            end
         end
     end
 end
 
---============================== UI: BUILD ==============================
+function UI.setStatus(text)
+    if not UI.configStatus then return end
+    UI.configStatus.Text = tostring(text)
+    UI.configStatus.TextTransparency = 0.1
+    UI.statusToken = (UI.statusToken or 0) + 1
+    local token = UI.statusToken
+    task.delay(3.5, safe("status-delay", function()
+        if not STATE.unloaded and UI.statusToken == token and UI.configStatus ~= nil then
+            tween(UI.configStatus, { TextTransparency = 0.35 }, 0.3)
+        end
+    end))
+end
+
 function UI.build()
-    if STATE.uiBuilt then return end
-    refreshAccentColors()
+    if STATE.rebuilding then return end
+    STATE.rebuilding = true
+    local ok, err = xpcall(UI._build, function(e) return tostring(e) .. "\n" .. debug.traceback() end)
+    STATE.rebuilding = false
+    if not ok then
+        logOnce("uibuild", "UI build failed: " .. tostring(err))
+        STATE.uiBuilt = false
+        return false
+    end
+    return true
+end
 
-    local parent = nil
-    if type(gethuiFn) == "function" then
-        local ok, h = pcall(gethuiFn)
-        if ok and typeof(h) == "Instance" then parent = h end
+function UI._build()
+    refreshColors()
+    -- tear down old UI only (never the global connections)
+    disconnectList(STATE.uiConns)
+    UI.closePopups = {}
+    UI.accentBindings = {}
+    UI.controls = { toggles = {}, sliders = {}, dropdowns = {}, pickers = {} }
+    UI.swatches = {}
+    if STATE.listening and STATE.listening.cancel then pcall(STATE.listening.cancel) end
+    STATE.listening = nil
+    STATE.uiBusy = false
+    local old = UI.gui
+    UI.gui = nil
+    UI.root = nil
+    UI.overlayLayer = nil
+    if UI.fovDraw ~= nil then
+        local d = UI.fovDraw
+        UI.fovDraw = nil
+        pcall(function() d:Remove() end)
     end
-    if not parent and CoreGui then
-        local ok, cg = pcall(function() return CoreGui end)
-        if ok then parent = cg end
-    end
-    if not parent and LocalPlayer then
-        local ok, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 3) end)
-        if ok then parent = pg end
-    end
-    if not parent then
-        print("[RivalsAimbot] no GUI parent available (CoreGui/PlayerGui missing)")
-        return
+    UI.fovFrame = nil
+    UI.floatBtn = nil
+    UI.aimBtn, UI.fireBtn, UI.panicBtn = nil, nil, nil
+    if old ~= nil then pcall(function() old:Destroy() end) end
+    ESP.buildPool("frame", nil) -- dummy parent nil: releases previous slots
+    for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+    ESP.slots = {}
+    ESP.mode = nil
+
+    local parent, parentName = UI.resolveParent()
+    if parent == nil then
+        logOnce("uiparent", "no GUI parent (gethui/CoreGui/PlayerGui); UI skipped, aimbot keeps running")
+        return false
     end
 
-    pcall(function()
-        local old = parent:FindFirstChild("RivalsAimbotUI")
-        if old then old:Destroy() end
-    end)
-
-    local gui = new("ScreenGui", {
-        Name = "RivalsAimbotUI", ResetOnSpawn = false, IgnoreGuiInset = true,
-        ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999999, Enabled = true,
+    local gui = uinew("ScreenGui", {
+        Name = "RivalsAimbotUI", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 999, Enabled = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     })
-    if not gui then
-        print("[RivalsAimbot] failed to create ScreenGui")
-        return
-    end
+    if gui == nil then logOnce("guinew", "ScreenGui creation failed"); return false end
     pcall(function() gui.Parent = parent end)
-    if not gui.Parent and LocalPlayer then
-        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if pg then pcall(function() gui.Parent = pg end) end
+    if gui.Parent == nil and LocalPlayer ~= nil then
+        local okP, pg = pcall(function() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+        if okP and pg ~= nil then pcall(function() gui.Parent = pg end); parentName = "PlayerGui" end
     end
-    if not gui.Parent then
-        print("[RivalsAimbot] failed to parent ScreenGui")
+    if gui.Parent == nil then
+        logOnce("guiparent", "could not parent ScreenGui")
         pcall(function() gui:Destroy() end)
-        return
+        return false
+    end
+    if API.protect_gui and parentName ~= "PlayerGui" then
+        local okP = pcall(API.protect_gui, gui)
+        if not okP then logOnce("protectgui", "protect_gui failed; continuing unprotected") end
     end
     UI.gui = gui
-    UI.initVisuals()
+    UI.parentName = parentName
 
-    local cam0 = workspace.CurrentCamera
-    local vp = (cam0 and cam0.ViewportSize) or Vector2.new(1280, 720)
-    local startX = math.max(8, math.floor((vp.X - UI.W) * 0.5))
-    local startY = math.max(8, math.floor((vp.Y - UI.H) * 0.5))
+    -- overlay layer (screen coordinates, below the window, never blocks input)
+    local overlay = uinew("Frame", {
+        Parent = gui, Name = "OverlayLayer", BackgroundTransparency = 1, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1),
+        Position = UDim2.fromOffset(0, 0), Active = false, ZIndex = 1,
+    })
+    pcall(function() overlay.Interactable = false end)
+    UI.overlayLayer = overlay
 
-    local root = new("Frame", {
-        Parent = gui, Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(UI.W, UI.H),
-        Position = UDim2.fromOffset(startX, startY), Active = false, ZIndex = 1,
-    })
-    UI.root = root
+    -- choose one renderer for overlays: Drawing (if it fully works) or GUI frames. Never mixed.
+    local mode = "frame"
+    if API.Drawing ~= nil then
+        local okD = xpcall(function()
+            UI.buildFovDrawing()
+            ESP.buildPool("drawing", nil)
+        end, function(e) logOnce("draw", "Drawing setup failed: " .. tostring(e)) end)
+        if okD and UI.fovDraw ~= nil and ESP.mode == "drawing" then
+            mode = "drawing"
+        end
+        if mode ~= "drawing" then
+            -- discard everything Drawing and rebuild on frames
+            if UI.fovDraw ~= nil then pcall(function() UI.fovDraw:Remove() end); UI.fovDraw = nil end
+            for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+            ESP.slots = {}
+            ESP.mode = nil
+        end
+    end
+    UI.drawMode = mode
+    STATE.drawMode = mode
+    if mode == "frame" then
+        UI.buildFovFrame(overlay)
+        ESP.buildPool("frame", overlay)
+    else
+        UI.buildFovFrame(overlay) -- kept hidden as instant fallback if Drawing dies later
+    end
+    if CONFIG.ESPTargetHighlight then pcall(ESP.initHighlights) end
 
-    local shadowFar = new("Frame", {
-        Parent = root, BackgroundColor3 = Color3.fromRGB(0, 0, 0), BackgroundTransparency = 0.72, BorderSizePixel = 0,
-        Size = UDim2.new(1, 20, 1, 26), Position = UDim2.fromOffset(-10, 4), ZIndex = 1, Active = false,
+    -- main holder (unscaled screen position) + UIScale on the window
+    local window = uinew("Frame", {
+        Parent = gui, Name = "Holder", BackgroundTransparency = 1, Size = UDim2.fromOffset(UI.W, UI.H), Position = UDim2.fromOffset(0, 0),
+        Active = false, ZIndex = 10,
     })
-    new("UICorner", { Parent = shadowFar, CornerRadius = UDim.new(0, 22) })
-    local shadowNear = new("Frame", {
-        Parent = root, BackgroundColor3 = Color3.fromRGB(0, 0, 0), BackgroundTransparency = 0.62, BorderSizePixel = 0,
-        Size = UDim2.new(1, 8, 1, 12), Position = UDim2.fromOffset(-4, 4), ZIndex = 2, Active = false,
+    if window == nil then logOnce("window", "window creation failed"); return false end
+    local scaleObj = uinew("UIScale", { Parent = window, Scale = 1 })
+    local shadow = uinew("Frame", {
+        Parent = window, Name = "Shadow", BackgroundColor3 = COL.black, BackgroundTransparency = 0.6, BorderSizePixel = 0,
+        Size = UDim2.new(1, 26, 1, 30), Position = UDim2.fromOffset(-13, 6), ZIndex = 9, Active = false,
     })
-    new("UICorner", { Parent = shadowNear, CornerRadius = UDim.new(0, 16) })
-    local window = new("Frame", {
-        Parent = root, Name = "Window", BackgroundColor3 = Theme.panel, BackgroundTransparency = 0.08, BorderSizePixel = 0,
-        Size = UDim2.new(1, 0, 1, 0), Position = UDim2.fromOffset(0, 0), ZIndex = 3, Active = false,
+    if shadow ~= nil then uinew("UICorner", { Parent = shadow, CornerRadius = UDim.new(0, 26) }) end
+    local panel = uinew("Frame", {
+        Parent = window, Name = "Panel", BackgroundColor3 = Theme.panel, BackgroundTransparency = 0.06, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 1, 0), Position = UDim2.fromOffset(0, 0), Active = false, ZIndex = 10,
     })
-    new("UICorner", { Parent = window, CornerRadius = UDim.new(0, 12) })
-    local winStroke = new("UIStroke", { Parent = window, Color = Color3.fromRGB(255, 255, 255), Transparency = 0.72, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
-    local winGrad = new("UIGradient", {
-        Parent = winStroke, Rotation = 35,
-        Color = ColorSequence.new({
-            ColorSequenceKeypoint.new(0, Theme.accentLight),
-            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(220, 220, 240)),
-            ColorSequenceKeypoint.new(1, Theme.accentDim),
-        }),
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.1),
-            NumberSequenceKeypoint.new(0.5, 0.6),
-            NumberSequenceKeypoint.new(1, 0.3),
-        }),
+    uinew("UICorner", { Parent = panel, CornerRadius = UDim.new(0, 14) })
+    local panelStroke = uinew("UIStroke", { Parent = panel, Color = COL.white, Transparency = 0.78, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+    local panelGrad = uinew("UIGradient", {
+        Parent = panelStroke, Rotation = 35,
+        Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Theme.accentLight), ColorSequenceKeypoint.new(0.5, Color3.fromRGB(215, 215, 235)), ColorSequenceKeypoint.new(1, Theme.accentDim) }),
+        Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(0.5, 0.6), NumberSequenceKeypoint.new(1, 0.3) }),
     })
-    UI.windowParts = { shadowFar, shadowNear, window }
-    UI.window = window
-    UI.bindAccent(function(a, l, d)
-        pcall(function()
-            winGrad.Color = ColorSequence.new({
-                ColorSequenceKeypoint.new(0, l),
-                ColorSequenceKeypoint.new(0.5, Color3.fromRGB(220, 220, 240)),
-                ColorSequenceKeypoint.new(1, d),
-            })
-        end)
-    end)
+    UI.holder, UI.window, UI.panel, UI.scaleObj, UI.panelGrad = window, window, panel, scaleObj, panelGrad
+    UI.root = window -- popups are parented here so they inherit the UIScale and hide with the holder
 
     --──────────── Top bar ────────────
-    local topbar = new("Frame", { Parent = window, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 52), Position = UDim2.fromOffset(0, 0), Active = true })
-    local logoBar = new("Frame", { Parent = topbar, BackgroundColor3 = Theme.accent, BorderSizePixel = 0, Size = UDim2.fromOffset(4, 26), Position = UDim2.fromOffset(16, 13) })
-    new("UICorner", { Parent = logoBar, CornerRadius = UDim.new(1, 0) })
-    new("TextLabel", { Parent = topbar, BackgroundTransparency = 1, Position = UDim2.fromOffset(28, 7), Size = UDim2.fromOffset(160, 24), Font = FONT, Text = "RIVALS", TextSize = 19, TextColor3 = Color3.fromRGB(248, 248, 255), TextXAlignment = Enum.TextXAlignment.Left })
-    local subtitle = new("TextLabel", { Parent = topbar, BackgroundTransparency = 1, Position = UDim2.fromOffset(29, 29), Size = UDim2.fromOffset(140, 14), Font = FONT, Text = "AIMBOT", TextSize = 9, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left })
+    local topbar = uinew("Frame", { Parent = panel, Name = "TopBar", BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 62), Position = UDim2.fromOffset(0, 0), Active = true })
+    UI.topbar = topbar
+    local logoBar = uinew("Frame", { Parent = topbar, BackgroundColor3 = Theme.accent, BorderSizePixel = 0, Size = UDim2.fromOffset(4, 28), Position = UDim2.fromOffset(14, 17), Active = false })
+    uinew("UICorner", { Parent = logoBar, CornerRadius = UDim.new(1, 0) })
+    uinew("TextLabel", { Parent = topbar, BackgroundTransparency = 1, Position = UDim2.fromOffset(24, 8), Size = UDim2.fromOffset(150, 26), Font = FONT, Text = "RIVALS", TextSize = 20, TextColor3 = Color3.fromRGB(248, 248, 255), TextXAlignment = Enum.TextXAlignment.Left, Active = false })
+    local subtitle = uinew("TextLabel", { Parent = topbar, BackgroundTransparency = 1, Position = UDim2.fromOffset(25, 33), Size = UDim2.fromOffset(120, 16), Font = FONT, Text = "AIMBOT 2.0", TextSize = 10, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left, Active = false })
 
-    local pill = new("Frame", { Parent = topbar, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -144, 0.5, 0), Size = UDim2.fromOffset(72, 24), BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.82, BorderSizePixel = 0 })
-    new("UICorner", { Parent = pill, CornerRadius = UDim.new(1, 0) })
-    local pillStroke = new("UIStroke", { Parent = pill, Color = Theme.accent, Transparency = 0.15, Thickness = 1 })
-    local statusDot = new("Frame", { Parent = pill, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 10, 0.5, 0), Size = UDim2.fromOffset(7, 7), BackgroundColor3 = Theme.accentLight, BorderSizePixel = 0 })
-    new("UICorner", { Parent = statusDot, CornerRadius = UDim.new(1, 0) })
-    local statusLabel = new("TextLabel", { Parent = pill, BackgroundTransparency = 1, Position = UDim2.new(0, 22, 0, 0), Size = UDim2.new(1, -24, 1, 0), Font = FONT, Text = "ON", TextSize = 11, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left })
+    local pill = uinew("Frame", { Parent = topbar, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -176, 0.5, 0), Size = UDim2.fromOffset(60, 28), BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.8, BorderSizePixel = 0, Active = false })
+    uinew("UICorner", { Parent = pill, CornerRadius = UDim.new(1, 0) })
+    local pillStroke = uinew("UIStroke", { Parent = pill, Color = Theme.accent, Transparency = 0.2, Thickness = 1 })
+    local statusDot = uinew("Frame", { Parent = pill, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.fromOffset(7, 7), BackgroundColor3 = Theme.accentLight, BorderSizePixel = 0, Active = false })
+    uinew("UICorner", { Parent = statusDot, CornerRadius = UDim.new(1, 0) })
+    local statusLabel = uinew("TextLabel", { Parent = pill, BackgroundTransparency = 1, Position = UDim2.fromOffset(19, 0), Size = UDim2.new(1, -22, 1, 0), Font = FONT, Text = "ON", TextSize = 12, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left, Active = false })
     UI.statusPill, UI.statusPillStroke, UI.statusDot, UI.statusLabel = pill, pillStroke, statusDot, statusLabel
+
+    -- 44x44 top buttons; PANIC is always visible (mobile has no End key)
+    local function topButton(text, rightOff, onClick, danger, w)
+        local bw = w or 44
+        local b = uinew("TextButton", {
+            Parent = topbar, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -rightOff, 0.5, 0), Size = UDim2.fromOffset(bw, 44),
+            BackgroundColor3 = COL.card, BackgroundTransparency = 0.06, AutoButtonColor = false,
+            Text = text, Font = FONT, TextSize = (w and 12) or 18, TextColor3 = danger and COL.danger or COL.text, BorderSizePixel = 0, Active = true,
+        })
+        if b == nil then return nil end
+        uinew("UICorner", { Parent = b, CornerRadius = UDim.new(0, 10) })
+        local st = uinew("UIStroke", { Parent = b, Color = COL.white, Transparency = 0.86, Thickness = 1 })
+        bindU(b.MouseEnter, "topbtn", function()
+            tween(b, { BackgroundColor3 = danger and COL.danger or Theme.accent, BackgroundTransparency = 0.0, TextColor3 = COL.white }, 0.12)
+            tween(st, { Transparency = 0.3 }, 0.12)
+        end)
+        bindU(b.MouseLeave, "topbtn", function()
+            tween(b, { BackgroundColor3 = COL.card, BackgroundTransparency = 0.06, TextColor3 = danger and COL.danger or COL.text }, 0.12)
+            tween(st, { Transparency = 0.86 }, 0.12)
+        end)
+        bindU(b.MouseButton1Click, "topbtn", function() pcall(onClick) end)
+        return b
+    end
+    local closeBtn = topButton("X", 8, function() UI.setOpen(false) end, true, nil)
+    local minBtn = topButton("—", 56, function() UI.setMinimized(true) end, false, nil)
+    local panicBtn = topButton("PANIC", 104, function() pcall(INIT.unload) end, true, 70)
+    UI.panicTopBtn = panicBtn
+    if closeBtn == nil or minBtn == nil or panicBtn == nil then logOnce("topbar", "top bar buttons incomplete") end
 
     UI.bindAccent(function(a, l, d)
         logoBar.BackgroundColor3 = a
         subtitle.TextColor3 = l
         statusDot.BackgroundColor3 = l
+        pcall(function()
+            panelGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, l), ColorSequenceKeypoint.new(0.5, Color3.fromRGB(215, 215, 235)), ColorSequenceKeypoint.new(1, d) })
+        end)
     end)
 
-    local function topButton(text, xOff, onClick, danger)
-        local b = new("TextButton", {
-            Parent = topbar, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, xOff, 0.5, 0), Size = UDim2.fromOffset(26, 26),
-            BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.95, AutoButtonColor = false,
-            Text = text, Font = FONT, TextSize = 15, TextColor3 = Theme.subtext, BorderSizePixel = 0, Active = true,
-        })
-        new("UICorner", { Parent = b, CornerRadius = UDim.new(0, 8) })
-        bind(b.MouseEnter, function()
-            tween(b, { BackgroundTransparency = danger and 0.78 or 0.9, BackgroundColor3 = danger and Color3.fromRGB(255, 70, 90) or Theme.accent, TextColor3 = Color3.fromRGB(255, 255, 255) }, 0.15)
-        end)
-        bind(b.MouseLeave, function()
-            tween(b, { BackgroundTransparency = 0.95, BackgroundColor3 = Color3.fromRGB(255, 255, 255), TextColor3 = Theme.subtext }, 0.15)
-        end)
-        bind(b.MouseButton1Click, function()
-            local ok, err = pcall(onClick)
-            if not ok then print("[RivalsAimbot] top button error: " .. tostring(err)) end
-        end)
-        return b
+    -- drag with one finger or mouse; clamped inside the visible area
+    local dragActive = false
+    local dragStartX, dragStartY, dragBaseX, dragBaseY = 0, 0, 0, 0
+    local function dragBegin(input)
+        if input == nil or input.Position == nil then return end
+        dragActive = true
+        STATE.uiBusy = true
+        dragStartX, dragStartY = input.Position.X, input.Position.Y
+        dragBaseX, dragBaseY = UI.posX, UI.posY
     end
-    topButton("-", -42, function() UI.setMinimized(true) end, false)
-    topButton("X", -12, function() UI.setVisible(false) end, true)
-
-    local dragStart, startPos
-    bind(topbar.InputBegan, function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragStart = Vector2.new(input.Position.X, input.Position.Y)
-            startPos = root.Position
-            STATE.uiDrag = true
-        end
+    bindU(topbar.InputBegan, "drag", function(input)
+        local tt = input.UserInputType
+        if tt == Enum.UserInputType.MouseButton1 or tt == Enum.UserInputType.Touch then dragBegin(input) end
     end)
-    bind(UserInputService.InputChanged, function(input)
-        if not dragStart then return end
-        if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
-        local cam = workspace.CurrentCamera
-        local vp2 = (cam and cam.ViewportSize) or vp
-        local dx = input.Position.X - dragStart.X
-        local dy = input.Position.Y - dragStart.Y
-        local nx = clamp(startPos.X.Offset + dx, 0, math.max(0, vp2.X - UI.W))
-        local ny = clamp(startPos.Y.Offset + dy, 0, math.max(0, vp2.Y - UI.H))
-        root.Position = UDim2.fromOffset(math.floor(nx), math.floor(ny))
+    bindU(UserInputService and UserInputService.InputChanged, "drag", function(input)
+        if not dragActive or input == nil or input.Position == nil then return end
+        local tt = input.UserInputType
+        if tt ~= Enum.UserInputType.MouseMovement and tt ~= Enum.UserInputType.Touch then return end
+        UI.setWindowPos(dragBaseX + (input.Position.X - dragStartX), dragBaseY + (input.Position.Y - dragStartY))
     end)
-    bind(UserInputService.InputEnded, function(input)
-        if dragStart ~= nil and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
-            dragStart = nil
-            STATE.uiDrag = false
+    local function dragEnd()
+        if dragActive then
+            dragActive = false
+            STATE.uiBusy = false
         end
+    end
+    bindU(UserInputService and UserInputService.InputEnded, "drag", function(input)
+        if input == nil then return end
+        local tt = input.UserInputType
+        if tt == Enum.UserInputType.MouseButton1 or tt == Enum.UserInputType.Touch then dragEnd() end
     end)
 
     --──────────── Tabs ────────────
-    local tabBar = new("Frame", { Parent = window, BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.955, BorderSizePixel = 0, Position = UDim2.fromOffset(16, 54), Size = UDim2.new(1, -32, 0, 32), Active = false })
-    new("UICorner", { Parent = tabBar, CornerRadius = UDim.new(0, 9) })
-    local content = new("Frame", { Parent = window, BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 94), Size = UDim2.new(1, 0, 1, -100), Active = false })
+    local tabBar = uinew("Frame", { Parent = panel, BackgroundColor3 = COL.card, BackgroundTransparency = 0.05, BorderSizePixel = 0, Position = UDim2.fromOffset(14, 66), Size = UDim2.new(1, -28, 0, 52), Active = false })
+    uinew("UICorner", { Parent = tabBar, CornerRadius = UDim.new(0, 12) })
+    local content = uinew("Frame", { Parent = panel, BackgroundTransparency = 1, Position = UDim2.fromOffset(0, 124), Size = UDim2.new(1, 0, 1, -130), Active = false })
+    UI.content = content
 
     local tabNames = { "Aimbot", "Visuals", "Config" }
-    local tabButtons, pages, pageOrders = {}, {}, {}
+    local tabButtons, pages = {}, {}
     local function makePage(i)
-        local page = new("ScrollingFrame", {
-            Parent = content, Name = "Page" .. tostring(i), BackgroundTransparency = 1, BorderSizePixel = 0,
-            Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 1, 0),
-            CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-            ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarThickness = 2,
-            ScrollBarImageColor3 = Theme.accent, ScrollBarImageTransparency = 0.25,
+        local page = uinew("ScrollingFrame", {
+            Parent = content, Name = "Page" .. tostring(i), BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(0, 0),
+            Size = UDim2.new(1, 0, 1, 0), CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+            ScrollingDirection = Enum.ScrollingDirection.Y, ScrollBarThickness = 3, ScrollBarImageColor3 = Theme.accent, ScrollBarImageTransparency = 0.25,
             Visible = (i == 1), Active = true, ClipsDescendants = true,
         })
-        new("UIPadding", { Parent = page, PaddingLeft = UDim.new(0, 16), PaddingRight = UDim.new(0, 12), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 16) })
-        new("UIListLayout", { Parent = page, FillDirection = Enum.FillDirection.Vertical, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Left })
+        if page == nil then return nil end
+        uinew("UIPadding", { Parent = page, PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 12), PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 18) })
+        uinew("UIListLayout", { Parent = page, FillDirection = Enum.FillDirection.Vertical, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8), HorizontalAlignment = Enum.HorizontalAlignment.Left })
         return page
     end
+    local tabW = (UI.W - 28 - 8 - 8) / 3
     local function selectTab(i)
         for _, fn in ipairs(UI.closePopups) do pcall(fn) end
-        for j, tb in ipairs(tabButtons) do
+        for j = 1, #tabButtons do
+            local tb, pg = tabButtons[j], pages[j]
             local sel = j == i
-            if pages[j] then pages[j].Visible = sel end
-            tween(tb, {
-                BackgroundColor3 = sel and Theme.accent or Color3.fromRGB(255, 255, 255),
-                BackgroundTransparency = sel and 0.80 or 1,
-                TextColor3 = sel and Theme.accentLight or Theme.subtext,
-            }, 0.15)
+            if pg ~= nil then pg.Visible = sel end
+            if tb ~= nil then
+                tween(tb, {
+                    BackgroundColor3 = sel and Theme.accent or COL.card,
+                    BackgroundTransparency = sel and 0.78 or 1,
+                    TextColor3 = sel and COL.white or COL.subtext,
+                }, 0.12)
+            end
         end
     end
-    local tabX = { 4, 132, 260 }
     for i, name in ipairs(tabNames) do
-        local tb = new("TextButton", {
-            Parent = tabBar, Position = UDim2.fromOffset(tabX[i], 4), Size = UDim2.fromOffset(124, 24),
-            BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 1, AutoButtonColor = false,
-            Text = name, Font = FONT, TextSize = 12, TextColor3 = Theme.subtext, BorderSizePixel = 0, Active = true,
+        local tb = uinew("TextButton", {
+            Parent = tabBar, Position = UDim2.fromOffset(4 + (i - 1) * (tabW + 4), 4), Size = UDim2.fromOffset(tabW, 44),
+            BackgroundColor3 = COL.card, BackgroundTransparency = 1, AutoButtonColor = false, Text = name, Font = FONT,
+            TextSize = 15, TextColor3 = COL.subtext, BorderSizePixel = 0, Active = true,
         })
-        new("UICorner", { Parent = tb, CornerRadius = UDim.new(0, 7) })
-        tabButtons[i] = tb
-        pages[i] = makePage(i)
-        bind(tb.MouseButton1Click, function() selectTab(i) end)
-        bind(tb.MouseEnter, function()
-            if not pages[i].Visible then tween(tb, { BackgroundTransparency = 0.92, TextColor3 = Theme.text }, 0.15) end
-        end)
-        bind(tb.MouseLeave, function()
-            if not pages[i].Visible then tween(tb, { BackgroundTransparency = 1, TextColor3 = Theme.subtext }, 0.15) end
-        end)
+        if tb ~= nil then
+            uinew("UICorner", { Parent = tb, CornerRadius = UDim.new(0, 9) })
+            tabButtons[i] = tb
+            pages[i] = makePage(i)
+            bindU(tb.MouseButton1Click, "tab", function() selectTab(i) end)
+        end
     end
     UI.pages = pages
-    UI.bindAccent(function(a, l, d)
-        for i, tb in ipairs(tabButtons) do
-            if pages[i] and pages[i].Visible then
+    UI.bindAccent(function(a, l)
+        for j = 1, #tabButtons do
+            local tb, pg = tabButtons[j], pages[j]
+            if tb ~= nil and pg ~= nil and pg.Visible then
                 tb.BackgroundColor3 = a
-                tb.TextColor3 = l
+                tb.TextColor3 = COL.white
             end
         end
         for _, pg in ipairs(pages) do
-            if pg then pcall(function() pg.ScrollBarImageColor3 = a end) end
+            if pg ~= nil then pcall(function() pg.ScrollBarImageColor3 = a end) end
         end
     end)
 
-    local function addItem(page, inst)
-        pageOrders[page] = (pageOrders[page] or 0) + 1
-        inst.LayoutOrder = pageOrders[page]
+    local orders = {}
+    local function add(page, inst)
+        if page == nil or inst == nil then return nil end
+        orders[page] = (orders[page] or 0) + 1
+        pcall(function() inst.LayoutOrder = orders[page] end)
         return inst
     end
-    local function section(page, text)
-        local lbl = UI.sectionLabel(page, text)
-        addItem(page, lbl)
-        return lbl
-    end
-    local function addToggle(grid, key, label, order, onChange)
-        local w = UI.createToggle(grid, {
-            label = label, value = CONFIG[key] == true, order = order,
-            onChange = function(v)
-                if onChange then pcall(onChange, v) else CONFIG[key] = v end
-            end,
+    local function section(page, text) return add(page, UI.sectionLabel(page, text)) end
+    local function grid(page, rows)
+        local g = uinew("Frame", { Parent = page, Size = UDim2.new(1, 0, 0, rows * 44 + math.max(0, rows - 1) * 8), BackgroundTransparency = 1, Active = false })
+        if g == nil then return nil end
+        uinew("UIGridLayout", {
+            Parent = g, CellSize = UDim2.new(0.5, -4, 0, 44), CellPadding = UDim2.fromOffset(8, 8),
+            FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Left,
         })
+        add(page, g)
+        return g
+    end
+    local gorders = {}
+    local function gorder(g, n)
+        gorders[g] = (gorders[g] or 0) + 1
+        return gorders[g]
+    end
+    local function addToggle(g, key, label, onChange)
+        local w = UI.makeToggle(g, {
+            label = label, value = CONFIG[key] == true,
+            onChange = function(v) if onChange then onChange(v) else CONFIG[key] = v end end,
+        })
+        if w.card ~= nil then pcall(function() w.card.LayoutOrder = gorder(g) end) end
         UI.controls.toggles[key] = w
         return w
     end
-    local function makeSlider(page, key, label, format, onChange)
+    local function addSlider(page, key, label, format, onChange)
         local r = RANGES[key]
-        local w = UI.createSlider(page, {
+        local w = UI.makeSlider(page, {
             label = label, value = CONFIG[key], min = r[1], max = r[2], step = r[3], precision = r[4], format = format,
-            onChange = function(v)
-                if onChange then pcall(onChange, v) else CONFIG[key] = v end
-            end,
+            onChange = function(v) if onChange then onChange(v) else CONFIG[key] = v end end,
         })
         UI.controls.sliders[key] = w
-        addItem(page, w.row)
+        add(page, w.row)
+        return w
+    end
+    local function addDropdown(page, key, label, options, onChange)
+        local w = UI.makeDropdown(page, { label = label, options = options, value = CONFIG[key], onChange = function(v) if onChange then onChange(v) else CONFIG[key] = v end end })
+        UI.controls.dropdowns[key] = w
+        add(page, w.row)
         return w
     end
 
     --──────────── Page 1: Aimbot ────────────
     local pageA = pages[1]
-    section(pageA, "AIMBOT")
-    local g1 = UI.createGrid(pageA, 3)
-    addItem(pageA, g1)
-    addToggle(g1, "Enabled", "Enabled", 1, function(v)
-        CONFIG.Enabled = v
-        STATE.target = nil; STATE.targetUser = nil; STATE.lastFire = 0; STATE.camPointDirty = true
-        UI.refreshStatus()
-    end)
-    addToggle(g1, "SilentAim", "Silent Aim", 2, function(v)
-        CONFIG.SilentAim = v
-        STATE.camPoint = nil; STATE.camPointDirty = true; STATE.camAngle = 180; STATE.lastFire = 0
-    end)
-    addToggle(g1, "AutoFire", "Auto Fire", 3, function(v) CONFIG.AutoFire = v; STATE.lastFire = 0 end)
-    addToggle(g1, "VisibleCheck", "Visible Check", 4, function(v) CONFIG.VisibleCheck = v; STATE.targetUser = nil; STATE.camPointDirty = true end)
-    addToggle(g1, "TeamCheck", "Team Check", 5, function(v) CONFIG.TeamCheck = v; STATE.targetUser = nil; STATE.camPointDirty = true end)
+    if pageA ~= nil then
+        section(pageA, "AIMBOT")
+        local gA = grid(pageA, 3)
+        if gA ~= nil then
+            addToggle(gA, "Enabled", "Enabled", function(v)
+                CONFIG.Enabled = v
+                STATE.target = nil; STATE.targetUser = nil; STATE.lastFire = 0; STATE.camPointDirty = true; STATE.fireWarned = false
+                UI.refreshStatus()
+            end)
+            addToggle(gA, "SilentAim", "Silent Aim", function(v)
+                CONFIG.SilentAim = v
+                STATE.camPoint = nil; STATE.camBase = nil; STATE.camPointDirty = true; STATE.camAngle = 180; STATE.lastFire = 0; STATE.fireWarned = false
+            end)
+            addToggle(gA, "AutoFire", "Auto Fire", function(v) CONFIG.AutoFire = v; STATE.lastFire = 0; STATE.fireWarned = false end)
+            addToggle(gA, "VisibleCheck", "Visible Check", function(v) CONFIG.VisibleCheck = v; STATE.targetUser = nil; STATE.camPointDirty = true end)
+            addToggle(gA, "TeamCheck", "Team Check", function(v) CONFIG.TeamCheck = v; STATE.targetUser = nil; STATE.camPointDirty = true; STATE.espDirty = true end)
+        end
+        section(pageA, "TARGETING")
+        addSlider(pageA, "FOV", "FOV", function(v) return string.format("%d px", v) end, function(v) CONFIG.FOV = v; STATE.fovDirty = true; UI.updateFov() end)
+        addSlider(pageA, "HeadChance", "Head Chance", function(v) return string.format("%d%%", v) end)
+        addSlider(pageA, "Smoothness", "Smoothness", function(v) return string.format("%d / 10", v) end)
+        addSlider(pageA, "ReactionMs", "Reaction", function(v) return string.format("%d ms", v) end)
+        addSlider(pageA, "MissChance", "Miss Chance", function(v) return string.format("%.1f%%", v) end)
+        addSlider(pageA, "FireDelay", "Fire Delay", function(v) return string.format("%.2f s", v) end)
+        addDropdown(pageA, "Priority", "Priority", { "Crosshair", "Distance" }, function(v) CONFIG.Priority = v; STATE.targetUser = nil end)
 
-    section(pageA, "TARGETING")
-    makeSlider(pageA, "FOV", "FOV", function(v) return string.format("%d px", math.floor(v + 0.5)) end)
-    makeSlider(pageA, "HeadChance", "Head Chance", function(v) return string.format("%d%%", math.floor(v + 0.5)) end)
-    makeSlider(pageA, "Smoothness", "Smoothness", function(v) return string.format("%d / 10", math.floor(v + 0.5)) end)
-    makeSlider(pageA, "ReactionMs", "Reaction", function(v) return string.format("%d ms", math.floor(v + 0.5)) end)
-    makeSlider(pageA, "MissChance", "Miss Chance", function(v) return string.format("%.1f%%", v) end)
-    makeSlider(pageA, "FireDelay", "Fire Delay", function(v) return string.format("%.2f s", v) end)
-    local dd = UI.createDropdown(pageA, {
-        label = "Priority", options = { "Crosshair", "Distance" }, value = CONFIG.Priority,
-        onChange = function(v) CONFIG.Priority = v; STATE.targetUser = nil end,
-    })
-    UI.controls.dropdowns.Priority = dd
-    addItem(pageA, dd.row)
+        section(pageA, "FOV CIRCLE")
+        local gF = grid(pageA, 1)
+        if gF ~= nil then addToggle(gF, "ShowFOV", "Show FOV", function(v) CONFIG.ShowFOV = v; STATE.fovDirty = true; UI.updateFov() end) end
+        local gF2 = grid(pageA, 1)
+        if gF2 ~= nil then addToggle(gF2, "FOVFollow", "FOV follows aimbot", function(v) CONFIG.FOVFollow = v; STATE.fovDirty = true; UI.updateFov() end) end
+        addSlider(pageA, "FOVRadius", "FOV Radius (manual)", function(v) return string.format("%d px", v) end, function(v) CONFIG.FOVRadius = v; STATE.fovDirty = true; UI.updateFov() end)
+
+        if IS_MOBILE then
+            section(pageA, "MOBILE INPUT")
+            local gM = grid(pageA, 1)
+            if gM ~= nil then
+                addToggle(gM, "TouchFireZone", "Touch Zone Fire", function(v) CONFIG.TouchFireZone = v end)
+            end
+            addDropdown(pageA, "TouchZone", "Fire Zone", TOUCH_ZONES, function(v) CONFIG.TouchZone = v end)
+        end
+    end
 
     --──────────── Page 2: Visuals ────────────
     local pageV = pages[2]
-    section(pageV, "OVERLAYS")
-    local g2 = UI.createGrid(pageV, 2)
-    addItem(pageV, g2)
-    addToggle(g2, "FOVCircle", "FOV Circle", 1, function(v) CONFIG.FOVCircle = v end)
-    addToggle(g2, "TargetLine", "Target Line", 2, function(v) CONFIG.TargetLine = v end)
-    addToggle(g2, "TargetBox", "Target Box", 3, function(v) CONFIG.TargetBox = v end)
-    addToggle(g2, "HideVisualsWithUI", "Hide with UI", 4, function(v) CONFIG.HideVisualsWithUI = v end)
-    section(pageV, "INFO")
-    local note = new("TextLabel", {
-        Parent = pageV, BackgroundColor3 = Color3.fromRGB(255, 255, 255), BackgroundTransparency = 0.955, BorderSizePixel = 0,
-        Size = UDim2.new(1, 0, 0, 64), Font = FONT,
-        Text = "Overlays use Drawing when the executor exposes it, otherwise GUI frames. Hide with UI hides overlays while the menu is closed. The FOV circle follows the FOV slider live.",
-        TextSize = 11, TextColor3 = Theme.subtext, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
-    })
-    new("UICorner", { Parent = note, CornerRadius = UDim.new(0, 9) })
-    new("UIPadding", { Parent = note, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) })
-    addItem(pageV, note)
+    if pageV ~= nil then
+        section(pageV, "ESP")
+        local gV = grid(pageV, 4)
+        if gV ~= nil then
+            addToggle(gV, "ESP", "ESP", function(v) CONFIG.ESP = v; STATE.espDirty = true end)
+            addToggle(gV, "ESPBoxes", "Boxes", function(v) CONFIG.ESPBoxes = v end)
+            addToggle(gV, "ESPNames", "Names", function(v) CONFIG.ESPNames = v end)
+            addToggle(gV, "ESPHealth", "Health Bar", function(v) CONFIG.ESPHealth = v end)
+            addToggle(gV, "ESPSnaplines", "Snaplines", function(v) CONFIG.ESPSnaplines = v end)
+            addToggle(gV, "ESPTargetHighlight", "Target Highlight", function(v)
+                CONFIG.ESPTargetHighlight = v
+                if v then pcall(ESP.initHighlights) else
+                    if ESP.hlCount == 0 then pcall(ESP.initHighlights) end
+                end
+                if not v then
+                    for i = 1, #ESP.hlPool do local h = ESP.hlPool[i]; if h ~= nil then pcall(function() h.Adornee = nil end) end end
+                    ESP.hlUsed = 0
+                end
+            end)
+            addToggle(gV, "ESPVisibleCheck", "Visible Check (dim)", function(v) CONFIG.ESPVisibleCheck = v end)
+        end
+        addSlider(pageV, "ESPMaxDistance", "Max Distance", function(v) return string.format("%d studs", v) end)
+        addSlider(pageV, "ESPHz", "ESP Update", function(v) return string.format("%d Hz", v) end, function(v)
+            CONFIG.ESPHz = v
+            if ESP.loopAwake ~= nil then task.spawn(ESP.loopAwake) end
+        end)
+
+        section(pageV, "COLORS")
+        local function swatchRow(cfgKey, presets)
+            local row = uinew("Frame", { Parent = pageV, Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = false })
+            if row == nil then return end
+            local items = {}
+            for i, rgb in ipairs(presets) do
+                local sw = makeSwatch(row, (i - 1) * 50, 0, rgb, function() CONFIG[cfgKey] = { rgb[1], rgb[2], rgb[3] } end, nil, true)
+                if sw ~= nil then table.insert(items, sw) end
+            end
+            table.insert(UI.swatches, { items = items, current = function() return CONFIG[cfgKey] end })
+            add(pageV, row)
+        end
+        add(pageV, UI.sectionLabel(pageV, "Accent"))
+        swatchRow("Accent", ACCENT_PRESETS)
+        add(pageV, UI.sectionLabel(pageV, "Enemy"))
+        swatchRow("EnemyColor", ENEMY_COLOR_PRESETS)
+        add(pageV, UI.sectionLabel(pageV, "Ally"))
+        swatchRow("AllyColor", ALLY_COLOR_PRESETS)
+        add(pageV, UI.sectionLabel(pageV, "NPC"))
+        swatchRow("NpcColor", NPC_COLOR_PRESETS)
+    end
 
     --──────────── Page 3: Config ────────────
     local pageC = pages[3]
-    section(pageC, "CONFIG")
-    local btnRow = new("Frame", { Parent = pageC, Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, Active = false })
-    UI.createButton(btnRow, { text = "Save", size = UDim2.fromOffset(124, 30), position = UDim2.fromOffset(0, 1), onClick = function() CONFIG_IO.save(true) end })
-    UI.createButton(btnRow, { text = "Load", size = UDim2.fromOffset(124, 30), position = UDim2.fromOffset(132, 1), onClick = function() CONFIG_IO.load(true) end })
-    UI.createButton(btnRow, { text = "Reset", size = UDim2.fromOffset(124, 30), position = UDim2.fromOffset(264, 1), onClick = function() CONFIG_IO.reset(true) end })
-    addItem(pageC, btnRow)
-    local cfgStatus = new("TextLabel", { Parent = pageC, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 14), Font = FONT, Text = "config: ready", TextSize = 11, TextColor3 = Theme.subtext, TextXAlignment = Enum.TextXAlignment.Left, TextTransparency = 0.2 })
-    new("UIPadding", { Parent = cfgStatus, PaddingLeft = UDim.new(0, 2) })
-    UI.configStatus = cfgStatus
-    addItem(pageC, cfgStatus)
+    if pageC ~= nil then
+        section(pageC, "CONFIG")
+        local btnRow = uinew("Frame", { Parent = pageC, Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = false })
+        if btnRow ~= nil then
+            local bw = (UI.W - 28 - 28 - 16) / 3
+            UI.makeButton(btnRow, { text = "Save", size = UDim2.fromOffset(bw, 44), position = UDim2.fromOffset(0, 0), onClick = function() CONFIG_IO.save() end })
+            UI.makeButton(btnRow, { text = "Load", size = UDim2.fromOffset(bw, 44), position = UDim2.fromOffset(bw + 8, 0), onClick = function() CONFIG_IO.load() end })
+            UI.makeButton(btnRow, { text = "Reset", size = UDim2.fromOffset(bw, 44), position = UDim2.fromOffset((bw + 8) * 2, 0), onClick = function() CONFIG_IO.reset() end })
+            add(pageC, btnRow)
+        end
+        local status = uinew("TextLabel", { Parent = pageC, BackgroundColor3 = COL.card, BackgroundTransparency = 0.06, Size = UDim2.new(1, 0, 0, 34), Font = FONT, Text = "config: ready", TextSize = 13, TextColor3 = Theme.subtext, TextXAlignment = Enum.TextXAlignment.Left, TextTransparency = 0.15, Active = false })
+        if status ~= nil then
+            uinew("UICorner", { Parent = status, CornerRadius = UDim.new(0, 9) })
+            uinew("UIPadding", { Parent = status, PaddingLeft = UDim.new(0, 12) })
+        end
+        UI.configStatus = status
+        add(pageC, status)
 
-    section(pageC, "ACCENT")
-    local swRow = new("Frame", { Parent = pageC, Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, Active = false })
-    UI.swatches = {}
-    for i, rgb in ipairs(ACCENT_PRESETS) do
-        local sw = new("TextButton", {
-            Parent = swRow, Position = UDim2.fromOffset((i - 1) * 40 + 2, 2), Size = UDim2.fromOffset(28, 28),
-            BackgroundColor3 = Color3.fromRGB(rgb[1], rgb[2], rgb[3]), AutoButtonColor = false, Text = "", BorderSizePixel = 0, Active = true,
-        })
-        new("UICorner", { Parent = sw, CornerRadius = UDim.new(1, 0) })
-        local swStroke = new("UIStroke", { Parent = sw, Color = Color3.fromRGB(0, 0, 0), Transparency = 0.7, Thickness = 1 })
-        table.insert(UI.swatches, { rgb = rgb, stroke = swStroke, button = sw })
-        bind(sw.MouseEnter, function()
-            tween(sw, { Size = UDim2.fromOffset(32, 32), Position = UDim2.fromOffset((i - 1) * 40, 0) }, 0.15)
-        end)
-        bind(sw.MouseLeave, function()
-            tween(sw, { Size = UDim2.fromOffset(28, 28), Position = UDim2.fromOffset((i - 1) * 40 + 2, 2) }, 0.15)
-        end)
-        bind(sw.MouseButton1Click, function()
-            CONFIG.Accent = { rgb[1], rgb[2], rgb[3] }
-            UI.applyAccent()
-        end)
+        section(pageC, "BALLISTICS")
+        local gB = grid(pageC, 1)
+        if gB ~= nil then
+            addToggle(gB, "Hitscan", "Hitscan", function(v) CONFIG.Hitscan = v; STATE.camPointDirty = true end)
+        end
+        addSlider(pageC, "BulletSpeed", "Bullet Speed", function(v) return string.format("%d st/s", v) end, function(v) CONFIG.BulletSpeed = v; STATE.camPointDirty = true end)
+
+        section(pageC, "KEYBINDS")
+        local kbDefs = {
+            { key = "Toggle", label = "Toggle Aimbot" },
+            { key = "UI", label = "Toggle UI" },
+            { key = "Mode", label = "Silent / Camera" },
+            { key = "Panic", label = "Panic (unload)" },
+        }
+        if IS_MOBILE then
+            local note = uinew("TextLabel", { Parent = pageC, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 34), Font = FONT, Text = "Touch mode: use the AIM / FIRE / PANIC buttons on screen. PC keybinds stay stored for desktop sessions.", TextSize = 12, TextColor3 = COL.subtext, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, Active = false })
+            add(pageC, note)
+            for _, def in ipairs(kbDefs) do
+                local row = uinew("Frame", { Parent = pageC, Size = UDim2.new(1, 0, 0, 44), BackgroundTransparency = 1, Active = false })
+                if row ~= nil then
+                    uinew("TextLabel", { Parent = row, BackgroundTransparency = 1, Size = UDim2.new(0.55, 0, 1, 0), Font = FONT, Text = def.label, TextSize = 14, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left, Active = false })
+                    local pill = uinew("Frame", { Parent = row, AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -2, 0.5, 0), Size = UDim2.fromOffset(96, 36), BackgroundColor3 = COL.card, BackgroundTransparency = 0.06, Active = false })
+                    if pill ~= nil then
+                        uinew("UICorner", { Parent = pill, CornerRadius = UDim.new(0, 9) })
+                        uinew("UIStroke", { Parent = pill, Color = Theme.accent, Transparency = 0.6, Thickness = 1 })
+                        uinew("TextLabel", { Parent = pill, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 1, 0), Font = FONT, Text = "Touch", TextSize = 14, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Center, Active = false })
+                    end
+                    add(pageC, row)
+                end
+            end
+        else
+            for _, def in ipairs(kbDefs) do
+                local w = UI.makeKeybind(pageC, {
+                    label = def.label, value = CONFIG.Keys[def.key],
+                    onChange = function(name) CONFIG.Keys[def.key] = name end,
+                })
+                UI.controls.pickers[def.key] = w
+                add(pageC, w.row)
+            end
+        end
     end
-    addItem(pageC, swRow)
 
-    section(pageC, "BALLISTICS")
-    local g3 = UI.createGrid(pageC, 1)
-    addItem(pageC, g3)
-    addToggle(g3, "Hitscan", "Hitscan", 1, function(v) CONFIG.Hitscan = v; STATE.camPointDirty = true end)
-    makeSlider(pageC, "BulletSpeed", "Bullet Speed", function(v) return string.format("%d st/s", math.floor(v + 0.5)) end, function(v) CONFIG.BulletSpeed = v; STATE.camPointDirty = true end)
-
-    section(pageC, "KEYBINDS")
-    local kbNote = new("TextLabel", { Parent = pageC, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 16), Font = FONT, Text = "Click a binding, then press the new key. Esc cancels.", TextSize = 11, TextColor3 = Theme.subtext, TextXAlignment = Enum.TextXAlignment.Left })
-    new("UIPadding", { Parent = kbNote, PaddingLeft = UDim.new(0, 2) })
-    addItem(pageC, kbNote)
-    local kbDefs = {
-        { key = "Toggle", label = "Toggle Aimbot" },
-        { key = "UI", label = "Toggle UI" },
-        { key = "Mode", label = "Silent / Camera" },
-        { key = "Panic", label = "Panic (unload)" },
-    }
-    for _, def in ipairs(kbDefs) do
-        local w = UI.createKeybind(pageC, {
-            label = def.label, value = CONFIG.Keys[def.key],
-            onChange = function(name) CONFIG.Keys[def.key] = name end,
+    --──────────── Dock (minimized) ────────────
+    local dock = uinew("Frame", {
+        Parent = gui, Name = "Dock", Visible = false, BackgroundColor3 = Theme.panel, BackgroundTransparency = 0.06, BorderSizePixel = 0,
+        Size = UDim2.fromOffset(212, 54), Position = UDim2.fromOffset(0, 0), ZIndex = 30, Active = true,
+    })
+    if dock ~= nil then
+        uinew("UICorner", { Parent = dock, CornerRadius = UDim.new(0, 14) })
+        local dockStroke = uinew("UIStroke", { Parent = dock, Color = Theme.accent, Transparency = 0.4, Thickness = 1 })
+        local dockDot = uinew("Frame", { Parent = dock, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromOffset(14, 27), Size = UDim2.fromOffset(9, 9), BackgroundColor3 = Theme.accentLight, BorderSizePixel = 0, Active = false })
+        if dockDot ~= nil then uinew("UICorner", { Parent = dockDot, CornerRadius = UDim.new(1, 0) }) end
+        uinew("TextLabel", { Parent = dock, BackgroundTransparency = 1, Position = UDim2.fromOffset(29, 0), Size = UDim2.fromOffset(96, 54), Font = FONT, Text = "AIMBOT", TextSize = 13, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Left, Active = false })
+        local dockLabel = uinew("TextLabel", { Parent = dock, BackgroundTransparency = 1, Position = UDim2.fromOffset(112, 0), Size = UDim2.fromOffset(34, 54), Font = FONT, Text = "ON", TextSize = 13, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left, Active = false })
+        local dockOpen, dockOpenStroke = UI.makeButton(dock, {
+            text = "OPEN", size = UDim2.fromOffset(56, 44), position = UDim2.fromOffset(150, 5), textSize = 12,
         })
-        UI.controls.pickers[def.key] = w
-        addItem(pageC, w.row)
+        if dockOpen ~= nil then
+            bindU(dockOpen.MouseButton1Click, "dock-open", function() UI.setMinimized(false) end)
+        end
+        UI.bindAccent(function(a, l)
+            dockStroke.Color = a
+            dockDot.BackgroundColor3 = l
+            dockLabel.TextColor3 = l
+            if dockOpenStroke ~= nil then dockOpenStroke.Color = a end
+        end)
+        bindU(dock.InputBegan, "dockdrag", function(input)
+            local tt = input.UserInputType
+            if tt == Enum.UserInputType.MouseButton1 or tt == Enum.UserInputType.Touch then dragBegin(input) end
+        end)
+        bindU(dock.MouseEnter, "dockhover", function() tween(dock, { BackgroundTransparency = 0.0 }, 0.12) end)
+        bindU(dock.MouseLeave, "dockhover", function() tween(dock, { BackgroundTransparency = 0.06 }, 0.12) end)
+        UI.dock, UI.dockStroke, UI.dockDot, UI.dockLabel = dock, dockStroke, dockDot, dockLabel
     end
 
-    --──────────── Minimized dock ────────────
-    local dock = new("Frame", {
-        Parent = root, Name = "Dock", Visible = false, BackgroundColor3 = Theme.panel, BackgroundTransparency = 0.08, BorderSizePixel = 0,
-        Size = UDim2.fromOffset(212, 38), Position = UDim2.fromOffset(0, 0), ZIndex = 5, Active = false,
+    --──────────── Floating 56x56 button (open/close UI without keyboard) ────────────
+    local fab = uinew("TextButton", {
+        Parent = gui, Name = "FloatButton", Size = UDim2.fromOffset(56, 56), Position = UDim2.fromOffset(0, 0), BackgroundColor3 = Theme.accent,
+        BackgroundTransparency = 0.1, AutoButtonColor = false, Text = "", BorderSizePixel = 0, ZIndex = 40, Active = true,
     })
-    new("UICorner", { Parent = dock, CornerRadius = UDim.new(0, 12) })
-    local dockStroke = new("UIStroke", { Parent = dock, Color = Theme.accent, Transparency = 0.35, Thickness = 1 })
-    local dockDot = new("Frame", { Parent = dock, AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromOffset(14, 19), Size = UDim2.fromOffset(8, 8), BackgroundColor3 = Theme.accentLight, BorderSizePixel = 0 })
-    new("UICorner", { Parent = dockDot, CornerRadius = UDim.new(1, 0) })
-    new("TextLabel", { Parent = dock, BackgroundTransparency = 1, Position = UDim2.fromOffset(28, 0), Size = UDim2.fromOffset(104, 38), Font = FONT, Text = "RIVALS AIMBOT", TextSize = 11, TextColor3 = Theme.text, TextXAlignment = Enum.TextXAlignment.Left })
-    local dockLabel = new("TextLabel", { Parent = dock, BackgroundTransparency = 1, Position = UDim2.fromOffset(133, 0), Size = UDim2.fromOffset(30, 38), Font = FONT, Text = "ON", TextSize = 11, TextColor3 = Theme.accentLight, TextXAlignment = Enum.TextXAlignment.Left })
-    local dockOpen = new("TextButton", {
-        Parent = dock, Position = UDim2.fromOffset(168, 6), Size = UDim2.fromOffset(36, 26),
-        BackgroundColor3 = Theme.accent, BackgroundTransparency = 0.78, AutoButtonColor = false, Text = "^",
-        Font = FONT, TextSize = 14, TextColor3 = Theme.accentLight, BorderSizePixel = 0, Active = true,
-    })
-    new("UICorner", { Parent = dockOpen, CornerRadius = UDim.new(0, 8) })
-    bind(dockOpen.MouseButton1Click, function() UI.setMinimized(false) end)
-    bind(dockOpen.MouseEnter, function() tween(dockOpen, { BackgroundTransparency = 0.55 }, 0.15) end)
-    bind(dockOpen.MouseLeave, function() tween(dockOpen, { BackgroundTransparency = 0.78 }, 0.15) end)
-    UI.dock, UI.dockDot, UI.dockLabel, UI.dockOpen = dock, dockDot, dockLabel, dockOpen
-    UI.bindAccent(function(a, l, d)
-        dockStroke.Color = a
-        dockDot.BackgroundColor3 = l
-        dockLabel.TextColor3 = l
-        dockOpen.BackgroundColor3 = a
-        dockOpen.TextColor3 = l
-    end)
+    if fab ~= nil then
+        uinew("UICorner", { Parent = fab, CornerRadius = UDim.new(1, 0) })
+        local fabStroke = uinew("UIStroke", { Parent = fab, Color = Theme.accentLight, Transparency = 0.2, Thickness = 1.5 })
+        uinew("TextLabel", { Parent = fab, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Font = FONT, Text = "R", TextSize = 22, TextColor3 = COL.white, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, Active = false, ZIndex = 41 })
+        bindU(fab.MouseButton1Click, "fab", function() UI.toggleFloating() end)
+        bindU(fab.MouseEnter, "fabhover", function() tween(fab, { BackgroundTransparency = 0.0, Size = UDim2.fromOffset(60, 60) }, 0.12) end)
+        bindU(fab.MouseLeave, "fabhover", function() tween(fab, { BackgroundTransparency = 0.1, Size = UDim2.fromOffset(56, 56) }, 0.12) end)
+        UI.bindAccent(function(a, l)
+            fab.BackgroundColor3 = a
+            fabStroke.Color = l
+        end)
+        UI.floatBtn = fab
+    end
+
+    --──────────── Mobile on-screen controls (AIM / FIRE / PANIC) ────────────
+    if IS_MOBILE then
+        local function ctrlButton(name, text, onClick, danger)
+            local b = uinew("TextButton", {
+                Parent = gui, Name = name, Size = UDim2.fromOffset(72, 56), Position = UDim2.fromOffset(0, 0), BackgroundColor3 = COL.card,
+                BackgroundTransparency = 0.08, AutoButtonColor = false, Text = "", BorderSizePixel = 0, ZIndex = 45, Active = true,
+            })
+            if b == nil then return nil, nil end
+            uinew("UICorner", { Parent = b, CornerRadius = UDim.new(0, 16) })
+            local st = uinew("UIStroke", { Parent = b, Color = danger and COL.danger or Theme.accent, Transparency = 0.35, Thickness = 1.5 })
+            local lbl = uinew("TextLabel", { Parent = b, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Font = FONT, Text = text, TextSize = 13, TextColor3 = COL.text, TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, Active = false, ZIndex = 46 })
+            bindU(b.MouseButton1Click, "ctrl", function()
+                pcall(onClick)
+                UI.refreshStatus()
+            end)
+            bindU(b.MouseEnter, "ctrlhover", function() tween(st, { Transparency = 0.0 }, 0.12) end)
+            bindU(b.MouseLeave, "ctrlhover", function() tween(st, { Transparency = 0.35 }, 0.12) end)
+            return b, lbl
+        end
+        UI.aimBtn, UI.aimBtnLabel = ctrlButton("AimButton", STATE.touchAim and "AIM ON" or "AIM OFF", function()
+            STATE.touchAim = not STATE.touchAim
+            STATE.target = nil; STATE.targetUser = nil; STATE.camPointDirty = true; STATE.lastFire = 0
+        end, false)
+        UI.fireBtn, UI.fireBtnLabel = ctrlButton("FireButton", STATE.touchFire and "FIRE ON" or "FIRE OFF", function()
+            STATE.touchFire = not STATE.touchFire
+        end, false)
+        UI.panicBtn, UI.panicBtnLabel = ctrlButton("PanicButton", "PANIC", function() INIT.unload() end, true)
+    end
 
     STATE.uiBuilt = true
+    UI.visible = true
+    UI.minimized = false
+    UI.attachGuiHooks()
+    selectTab(1)
+    UI.applyAccent()
+    UI.layout(true)
+    UI.applyWindowVisibility()
     UI.refreshStatus()
     UI.refreshSwatches()
-    selectTab(1)
-    UI.setMinimized(false)
-    UI.setVisible(true)
-    print("[RivalsAimbot] UI ready (" .. (STATE.drawingFallback and "frame overlays" or "Drawing overlays") .. ")")
+    return true
+end
+
+--============================== UI: LAYOUT / OVERLAYS ==============================
+function UI.readInsets()
+    local l, t, r, b = 0, 0, 0, 0
+    if GuiService then
+        local ok, a, c = pcall(function() return GuiService:GetGuiInset() end)
+        if ok then
+            -- modern API: (topLeft Vector2, bottomRight Vector2); legacy: four numbers
+            if typeof(a) == "Vector2" then
+                l, t = a.X, a.Y
+                if typeof(c) == "Vector2" then r, b = c.X, c.Y end
+            elseif type(a) == "number" then
+                l, t = a, (type(c) == "number" and c) or 0
+            end
+        end
+    end
+    STATE.insetL, STATE.insetT, STATE.insetR, STATE.insetB = l, t, r, b
+end
+
+function UI.computeScale()
+    local vpW, vpH = STATE.vpW, STATE.vpH
+    local s = vpW / 520
+    local sy = vpH / 760
+    if sy < s then s = sy end
+    return clamp(s, 0.55, 1.0)
+end
+
+function UI.setWindowPos(x, y)
+    local s = UI.scale or 1
+    local w = UI.W * s
+    local h = UI.H * s
+    local top = STATE.insetT
+    local maxX = STATE.vpW - w
+    if maxX < 0 then maxX = 0 end
+    local maxY = STATE.vpH - h
+    if maxY < top then maxY = top end
+    x = clamp(x, 0, maxX)
+    y = clamp(y, top, maxY)
+    UI.posX, UI.posY = x, y
+    local target = UI.minimized and UI.dock or UI.window
+    if target ~= nil then
+        pcall(function() target.Position = UDim2.fromOffset(math.floor(x), math.floor(y)) end)
+    end
+end
+
+-- Recompute viewport metrics, window scale and positions. Cheap; called on build and viewport changes.
+function UI.layout(initial)
+    local camera = Workspace.CurrentCamera
+    local vpW, vpH = STATE.vpW, STATE.vpH
+    if camera ~= nil then
+        local ok, v = pcall(function() return camera.ViewportSize end)
+        if ok and v ~= nil then vpW, vpH = v.X, v.Y end
+    end
+    if vpW == nil or vpW < 64 then vpW = 1280 end
+    if vpH == nil or vpH < 64 then vpH = 720 end
+    STATE.vpW, STATE.vpH = vpW, vpH
+    STATE.centerX, STATE.centerY = vpW * 0.5, vpH * 0.5
+    UI.readInsets()
+    local s = UI.computeScale()
+    UI.scale, UI.lastScale = s, s
+    if UI.scaleObj ~= nil then pcall(function() UI.scaleObj.Scale = s end) end
+    local w, h = UI.W * s, UI.H * s
+    if initial or UI.posX == nil then
+        UI.posX = clamp((vpW - w) * 0.5, 0, math.max(0, vpW - w))
+        UI.posY = STATE.insetT + clamp(((vpH - STATE.insetT) - h) * 0.5, 0, math.max(0, (vpH - STATE.insetT) - h))
+    end
+    UI.setWindowPos(UI.posX, UI.posY)
+    if UI.dock ~= nil then
+        local d = UI.dock
+        if not UI.minimized and UI.visible then
+            pcall(function() d.Position = UDim2.fromOffset(math.floor(UI.posX), math.floor(UI.posY)) end)
+        end
+    end
+    if UI.floatBtn ~= nil then
+        local ok = pcall(function() UI.floatBtn.Position = UDim2.fromOffset(vpW - 56 - 12, STATE.insetT + 64) end)
+        if not ok then logOnce("fabpos", "FAB position failed") end
+    end
+    if IS_MOBILE then
+        local x = 12
+        local bottom = vpH - 14
+        if UI.fireBtn ~= nil then pcall(function() UI.fireBtn.Position = UDim2.fromOffset(x, bottom - 56) end) end
+        if UI.aimBtn ~= nil then pcall(function() UI.aimBtn.Position = UDim2.fromOffset(x, bottom - 56 * 2 - 10) end) end
+        if UI.panicBtn ~= nil then pcall(function() UI.panicBtn.Position = UDim2.fromOffset(x, bottom - 56 * 3 - 20) end) end
+    end
+    STATE.espDirty = true
+    UI.updateFov()
+end
+
+function UI.updateFov()
+    STATE.fovDirty = false
+    local r = CONFIG.FOV
+    if CONFIG.FOVFollow == false then r = CONFIG.FOVRadius end
+    r = clamp(r, 10, 600)
+    STATE.fovRadius = r
+    local show = CONFIG.ShowFOV == true and not STATE.unloaded and not STATE.fatal
+    local drawing = UI.drawMode == "drawing"
+    if UI.fovDraw ~= nil then
+        local ok = pcall(function()
+            UI.fovDraw.Position = Vector2.new(STATE.centerX, STATE.centerY)
+            UI.fovDraw.Radius = r
+            UI.fovDraw.Color = Theme.accent
+            UI.fovDraw.Transparency = 0.35
+            UI.fovDraw.Visible = show and drawing
+        end)
+        if not ok and drawing then
+            logOnce("fovdraw", "Drawing circle failed at runtime; switching FOV + ESP to GUI frames")
+            pcall(function() UI.fovDraw:Remove() end)
+            UI.fovDraw = nil
+            UI.drawMode = "frame"
+            STATE.drawMode = "frame"
+            UI.drawMode = "frame"
+            for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+            ESP.slots = {}
+            ESP.mode = nil
+            local okP = pcall(function() ESP.buildPool("frame", UI.overlayLayer) end)
+            if not okP then logOnce("espframes", "frame ESP pool unavailable") end
+            drawing = false
+        end
+    end
+    if UI.fovFrame ~= nil then
+        pcall(function()
+            UI.fovFrame.Position = UDim2.fromOffset(STATE.centerX, STATE.centerY)
+            UI.fovFrame.Size = UDim2.fromOffset(r * 2, r * 2)
+            UI.fovFrame.Visible = show and not drawing
+            if UI.fovStroke ~= nil then
+                UI.fovStroke.Color = Theme.accent
+                UI.fovStroke.Thickness = 1.5
+                UI.fovStroke.Transparency = 0.55
+            end
+        end)
+    end
+end
+
+function UI.buildFovDrawing()
+    if API.Drawing == nil then return false end
+    local ok, c = pcall(function() return API.Drawing.new("Circle") end)
+    if not ok or c == nil then return false end
+    local ok2 = pcall(function()
+        c.Thickness = 1.5
+        c.Filled = false
+        c.NumSides = 48
+        c.Color = Theme.accent
+        c.Transparency = 0.35
+        c.Visible = false
+        c.Position = Vector2.new(STATE.centerX, STATE.centerY)
+        c.Radius = CONFIG.FOV
+    end)
+    if not ok2 then pcall(function() c:Remove() end); return false end
+    UI.fovDraw = c
+    return true
+end
+
+function UI.buildFovFrame(overlay)
+    if overlay == nil then return nil end
+    local f = uinew("Frame", {
+        Parent = overlay, Name = "FovCircle", BackgroundTransparency = 1, BorderSizePixel = 0, AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromOffset(STATE.centerX, STATE.centerY), Size = UDim2.fromOffset(240, 240), Visible = false, Active = false, ZIndex = 2,
+    })
+    if f == nil then return nil end
+    uinew("UICorner", { Parent = f, CornerRadius = UDim.new(1, 0) })
+    local st = uinew("UIStroke", { Parent = f, Color = Theme.accent, Thickness = 1.5, Transparency = 0.55, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+    pcall(function() f.Interactable = false end)
+    UI.fovFrame, UI.fovStroke = f, st
+    return f
+end
+
+function UI.applyWindowVisibility()
+    local open = UI.visible == true and STATE.uiBuilt == true and UI.gui ~= nil and UI.gui.Parent ~= nil
+    local shown = open and not UI.minimized
+    if UI.window ~= nil then pcall(function() UI.window.Visible = shown end) end
+    if UI.dock ~= nil then pcall(function() UI.dock.Visible = open and UI.minimized == true end) end
+    local target = UI.minimized and UI.dock or UI.window
+    if target ~= nil and UI.posX ~= nil then
+        pcall(function() target.Position = UDim2.fromOffset(math.floor(UI.posX), math.floor(UI.posY)) end)
+    end
+    if not shown then
+        for _, fn in ipairs(UI.closePopups) do pcall(fn) end
+        if STATE.listening and STATE.listening.cancel then pcall(STATE.listening.cancel) end
+    end
+end
+
+function UI.setOpen(v)
+    UI.visible = v == true
+    if UI.visible then UI.minimized = false end
+    UI.applyWindowVisibility()
+end
+
+function UI.setMinimized(v)
+    UI.minimized = v == true
+    if UI.minimized then UI.visible = true end
+    UI.applyWindowVisibility()
+end
+
+function UI.toggleFloating()
+    if STATE.uiBuilt ~= true or UI.gui == nil then
+        UI.recreateNow()
+        return
+    end
+    local shown = UI.visible == true and UI.minimized ~= true
+    if shown then
+        UI.setMinimized(true)
+    else
+        UI.setOpen(true)
+    end
+end
+
+function UI.updatePulse(now)
+    local k = 0.5 + 0.5 * math.sin(now * 4.5)
+    local tr = 0.08 + k * 0.5
+    if UI.statusDot ~= nil then UI.statusDot.BackgroundTransparency = tr end
+    if UI.dockDot ~= nil then UI.dockDot.BackgroundTransparency = tr end
+end
+
+--============================== UI: REBUILD ON RESPAWN/DESTROY ==============================
+function UI.attachGuiHooks()
+    local gui = UI.gui
+    if gui == nil then return end
+    bindU(gui.Destroying, "gui-destroying", function()
+        if UI.gui == gui then
+            logOnce("gui-destroy", "UI destroyed by the game; scheduling rebuild")
+            UI.scheduleRebuild()
+        end
+    end)
+    bindU(gui.AncestryChanged, "gui-ancestry", function(_, parent)
+        if UI.gui ~= gui then return end
+        if parent == nil then
+            logOnce("gui-unparent", "UI unparented/destroyed; scheduling rebuild")
+            UI.scheduleRebuild()
+        end
+    end)
+end
+
+function UI.recreateNow()
+    if STATE.unloaded or STATE.rebuilding then return false end
+    STATE.rebuilding = true
+    STATE.rebuildScheduled = false
+    local ok, res = xpcall(UI._build, function(e) return tostring(e) end)
+    STATE.rebuilding = false
+    if not ok then logOnce("rebuild", "UI rebuild failed: " .. tostring(res)); return false end
+    if res == false then return false end
+    STATE.lastRebuild = os.clock()
+    print("[RivalsAimbot] UI rebuilt (respawn/destroy recovery)")
+    return true
+end
+
+function UI.scheduleRebuild()
+    if STATE.unloaded or STATE.rebuilding then return end
+    if STATE.rebuildScheduled then return end
+    STATE.rebuildScheduled = true
+    local wait = 0.6
+    local since = os.clock() - (STATE.lastRebuild or -100)
+    if since < 5 then wait = 5 - since end
+    task.delay(wait, safe("rebuild-delay", function()
+        STATE.rebuildScheduled = false
+        if STATE.unloaded or STATE.rebuilding then return end
+        UI.recreateNow()
+    end))
+end
+
+function UI.destroy()
+    disconnectList(STATE.uiConns)
+    if UI.gui ~= nil then
+        local g = UI.gui
+        UI.gui = nil
+        pcall(function() g:Destroy() end)
+    end
+    if UI.fovDraw ~= nil then
+        local d = UI.fovDraw
+        UI.fovDraw = nil
+        pcall(function() d:Remove() end)
+    end
+    for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+    ESP.slots = {}
+    ESP.mode = nil
+    ESP.destroyHighlights()
+    UI.root, UI.window, UI.dock, UI.floatBtn, UI.overlayLayer, UI.fovFrame = nil, nil, nil, nil, nil, nil
+    UI.aimBtn, UI.fireBtn, UI.panicBtn = nil, nil, nil
+    UI.minimized = false
+    STATE.uiBuilt = false
+end
+
+--============================== ESP LOOP (separate 5-20 Hz) ==============================
+function ESP.loopAwake()
+    if STATE.unloaded or STATE.espRunning then return end
+    STATE.espRunning = true
+    task.spawn(safe("esp-loop", function()
+        while not STATE.unloaded do
+            local hz = clamp(CONFIG.ESPHz or 10, 5, 20)
+            local ok = pcall(ESP.tick, os.clock())
+            if not ok then logOnce("esp-tick", "ESP tick error skipped") end
+            task.wait(1 / hz)
+        end
+        STATE.espRunning = false
+        ESP.hideAll()
+    end))
 end
 
 --============================== CONFIG IO ==============================
+local BOOL_KEYS = { "Enabled", "SilentAim", "AutoFire", "VisibleCheck", "TeamCheck", "ShowFOV", "FOVFollow", "ESP", "ESPBoxes", "ESPNames", "ESPHealth", "ESPSnaplines", "ESPTargetHighlight", "ESPVisibleCheck", "TouchFireZone", "Hitscan" }
+local COLOR_KEYS = { "Accent", "EnemyColor", "AllyColor", "NpcColor" }
+
+local function normalizeKeyName(name)
+    if type(name) ~= "string" then return nil end
+    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+    if ok and kc ~= nil then return kc.Name end
+    local aliases = { RightControl = "RightCtrl", LeftControl = "LeftCtrl", Escape = "Escape" }
+    local alias = aliases[name]
+    if alias ~= nil then
+        local ok2, kc2 = pcall(function() return Enum.KeyCode[alias] end)
+        if ok2 and kc2 ~= nil then return kc2.Name end
+    end
+    return nil
+end
+
+local function sanitizeColor(t, fallback)
+    if type(t) ~= "table" then return { fallback[1], fallback[2], fallback[3] } end
+    local out = {}
+    for i = 1, 3 do
+        local v = t[i]
+        if type(v) ~= "number" or v ~= v then return { fallback[1], fallback[2], fallback[3] } end
+        out[i] = clamp(math.floor(v), 0, 255)
+    end
+    return out
+end
+
 local function sanitizeConfig(cfg)
     local out = deepCopy(DEFAULT_CONFIG)
     if type(cfg) ~= "table" then return out end
-    local bools = { "Enabled", "SilentAim", "AutoFire", "VisibleCheck", "TeamCheck", "FOVCircle", "TargetLine", "TargetBox", "HideVisualsWithUI", "Hitscan" }
-    for _, k in ipairs(bools) do
+    for _, k in ipairs(BOOL_KEYS) do
         if type(cfg[k]) == "boolean" then out[k] = cfg[k] end
     end
     for k, r in pairs(RANGES) do
@@ -2201,35 +3518,35 @@ local function sanitizeConfig(cfg)
         if type(v) == "number" and v == v then out[k] = clamp(v, r[1], r[2]) end
     end
     if cfg.Priority == "Crosshair" or cfg.Priority == "Distance" then out.Priority = cfg.Priority end
-    if type(cfg.Accent) == "table" then
-        local acc, okA = {}, true
-        for i = 1, 3 do
-            local v = cfg.Accent[i]
-            if type(v) == "number" and v == v then acc[i] = clamp(math.floor(v), 0, 255) else okA = false end
-        end
-        if okA and acc[1] and acc[2] and acc[3] then out.Accent = acc end
-    end
+    if cfg.TouchZone == "Corner" or cfg.TouchZone == "RightHalf" or cfg.TouchZone == "BottomHalf" then out.TouchZone = cfg.TouchZone end
+    for _, k in ipairs(COLOR_KEYS) do out[k] = sanitizeColor(cfg[k], DEFAULT_CONFIG[k]) end
     if type(cfg.Keys) == "table" then
         for k, _ in pairs(DEFAULT_KEYS) do
-            if type(cfg.Keys[k]) == "string" and #cfg.Keys[k] > 0 then out.Keys[k] = cfg.Keys[k] end
+            local v = cfg.Keys[k]
+            if type(v) == "string" and #v > 0 and #v <= 24 then
+                out.Keys[k] = normalizeKeyName(v) or v
+            end
         end
     end
     return out
 end
 
-local function pullSaved()
-    if type(isfileFn) == "function" and type(readfileFn) == "function" then
-        local okE, exists = pcall(isfileFn, CONFIG_FILE)
-        if okE and exists then
-            local okR, raw = pcall(readfileFn, CONFIG_FILE)
-            if okR and type(raw) == "string" and #raw > 0 then
-                local okD, d = pcall(function() return HttpService:JSONDecode(raw) end)
-                if okD and type(d) == "table" then return d end
-            end
-        end
+function CONFIG_IO.syncWidgets()
+    if not STATE.uiBuilt then return end
+    local ctl = UI.controls
+    if ctl == nil then return end
+    for k, w in pairs(ctl.toggles) do
+        if type(CONFIG[k]) == "boolean" then pcall(w.set, CONFIG[k]) end
     end
-    if type(genv.RivalsAimbotConfig) == "table" then return genv.RivalsAimbotConfig end
-    return nil
+    for k, w in pairs(ctl.sliders) do
+        if type(CONFIG[k]) == "number" then pcall(w.set, CONFIG[k]) end
+    end
+    for k, w in pairs(ctl.dropdowns) do
+        if CONFIG[k] ~= nil then pcall(w.set, CONFIG[k]) end
+    end
+    for k, w in pairs(ctl.pickers) do
+        if CONFIG.Keys[k] ~= nil then pcall(w.set, CONFIG.Keys[k]) end
+    end
 end
 
 function CONFIG_IO.apply(cfg, pushWidgets)
@@ -2237,110 +3554,95 @@ function CONFIG_IO.apply(cfg, pushWidgets)
     local keys = clean.Keys
     for k, v in pairs(clean) do CONFIG[k] = v end
     CONFIG.Keys = keys
-    refreshAccentColors()
+    refreshColors()
     STATE.target = nil
     STATE.targetUser = nil
     STATE.camPoint = nil
     STATE.camBase = nil
     STATE.camPointDirty = true
+    STATE.camAngle = 180
     STATE.lastFire = 0
     STATE.lastPoint = nil
-    if pushWidgets and STATE.uiBuilt then
-        local ctl = UI.controls
-        if ctl then
-            for k, w in pairs(ctl.toggles) do
-                if type(clean[k]) == "boolean" then pcall(w.set, clean[k]) end
-            end
-            for k, w in pairs(ctl.sliders) do
-                if type(clean[k]) == "number" then pcall(w.set, clean[k]) end
-            end
-            for k, w in pairs(ctl.dropdowns) do
-                if clean[k] ~= nil then pcall(w.set, clean[k]) end
-            end
-            for k, w in pairs(ctl.pickers) do
-                if clean.Keys and clean.Keys[k] then pcall(w.set, clean.Keys[k]) end
+    STATE.fireWarned = false
+    STATE.fovDirty = true
+    STATE.espDirty = true
+    if pushWidgets and STATE.uiBuilt then CONFIG_IO.syncWidgets() end
+    if STATE.uiBuilt then
+        UI.applyAccent()
+        UI.refreshStatus()
+    end
+end
+
+local function pullSaved()
+    if API.isfile and API.readfile then
+        local okE, exists = pcall(API.isfile, CONFIG_FILE)
+        if okE and exists then
+            local okR, raw = pcall(API.readfile, CONFIG_FILE)
+            if okR and type(raw) == "string" and #raw > 0 then
+                local okD, d = pcall(function() return HttpService:JSONDecode(raw) end)
+                if okD and type(d) == "table" then return d end
+                logOnce("cfg-json", CONFIG_FILE .. " is not valid JSON; ignoring file")
             end
         end
     end
-    if UI.applyAccent then pcall(UI.applyAccent) end
-    if UI.refreshStatus then pcall(UI.refreshStatus) end
+    if type(genv.RivalsAimbotConfig) == "table" then return genv.RivalsAimbotConfig end
+    return nil
 end
 
 function CONFIG_IO.save()
     local data = deepCopy(CONFIG)
     genv.RivalsAimbotConfig = deepCopy(data)
-    if type(writefileFn) == "function" then
+    if API.writefile and HttpService ~= nil then
         local okEnc, encoded = pcall(function() return HttpService:JSONEncode(data) end)
         if okEnc and type(encoded) == "string" then
-            local okW, err = pcall(writefileFn, CONFIG_FILE, encoded)
+            local okW, err = pcall(API.writefile, CONFIG_FILE, encoded)
             if okW then
-                if UI.setConfigStatus then UI.setConfigStatus("saved to getgenv() and " .. CONFIG_FILE) end
+                UI.setStatus("saved to getgenv() and " .. CONFIG_FILE)
                 return true
             end
-            print("[RivalsAimbot] writefile failed: " .. tostring(err))
-            if UI.setConfigStatus then UI.setConfigStatus("saved to getgenv() only (writefile failed)") end
+            logOnce("cfg-write", "writefile failed: " .. tostring(err))
+            UI.setStatus("saved to getgenv() only (writefile failed)")
             return true
         end
     end
-    if UI.setConfigStatus then UI.setConfigStatus("saved to getgenv().RivalsAimbotConfig (no writefile)") end
+    UI.setStatus("saved to getgenv() only (" .. (API.writefile and "encode failed" or "no writefile") .. ")")
     return true
 end
 
 function CONFIG_IO.load()
     local data = nil
-    if type(isfileFn) == "function" and type(readfileFn) == "function" then
-        local okE, exists = pcall(isfileFn, CONFIG_FILE)
+    if API.isfile and API.readfile then
+        local okE, exists = pcall(API.isfile, CONFIG_FILE)
         if okE and exists then
-            local okR, raw = pcall(readfileFn, CONFIG_FILE)
+            local okR, raw = pcall(API.readfile, CONFIG_FILE)
             if okR and type(raw) == "string" and #raw > 0 then
                 local okD, decoded = pcall(function() return HttpService:JSONDecode(raw) end)
                 if okD and type(decoded) == "table" then
                     data = decoded
                 else
-                    print("[RivalsAimbot] " .. CONFIG_FILE .. " is not valid JSON; ignoring file")
+                    logOnce("cfg-loadjson", CONFIG_FILE .. " is not valid JSON; ignoring file")
                 end
             end
         end
     end
     if data == nil and type(genv.RivalsAimbotConfig) == "table" then data = genv.RivalsAimbotConfig end
     if data == nil then
-        if UI.setConfigStatus then UI.setConfigStatus("no saved config found") end
+        UI.setStatus("no saved config found")
         return false
     end
     CONFIG_IO.apply(data, true)
-    if UI.setConfigStatus then UI.setConfigStatus("config loaded") end
+    UI.setStatus("config loaded")
     return true
 end
 
 function CONFIG_IO.reset()
     CONFIG_IO.apply(deepCopy(DEFAULT_CONFIG), true)
-    if UI.setConfigStatus then UI.setConfigStatus("config reset to defaults") end
+    UI.setStatus("config reset to defaults")
     return true
 end
 
 --============================== INIT ==============================
-local INIT = {}
-
-local KEY_ALIASES = {
-    RightShift = "RightShift", LeftShift = "LeftShift", RightControl = "RightCtrl", LeftControl = "LeftCtrl",
-    RightAlt = "RightAlt", LeftAlt = "LeftAlt", Escape = "Escape", Return = "Return", Backspace = "Backspace",
-    Space = "Space", Tab = "Tab", Delete = "Delete", End = "End", Home = "Home", Insert = "Insert",
-    PageUp = "PageUp", PageDown = "PageDown", Up = "Up", Down = "Down", Left = "Left", Right = "Right",
-}
-
-local function normalizeKeyName(name)
-    if type(name) ~= "string" then return nil end
-    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
-    if ok and kc then return kc.Name end
-    local alias = KEY_ALIASES[name]
-    if alias then
-        local ok2, kc2 = pcall(function() return Enum.KeyCode[alias] end)
-        if ok2 and kc2 then return kc2.Name end
-    end
-    return nil
-end
-
-local function setEnabled(v)
+local function setEnabled(v, fromUser)
     CONFIG.Enabled = v == true
     STATE.target = nil
     STATE.targetUser = nil
@@ -2348,48 +3650,176 @@ local function setEnabled(v)
     STATE.camPoint = nil
     STATE.camBase = nil
     STATE.camPointDirty = true
-    if UI.controls and UI.controls.toggles.Enabled then pcall(UI.controls.toggles.Enabled.set, CONFIG.Enabled) end
-    if UI.refreshStatus then pcall(UI.refreshStatus) end
+    STATE.fireWarned = false
+    if fromUser and UI.controls ~= nil and UI.controls.toggles.Enabled ~= nil then pcall(UI.controls.toggles.Enabled.set, CONFIG.Enabled) end
+    if STATE.uiBuilt then UI.refreshStatus() end
 end
 
-local function setSilent(v)
+local function setSilent(v, fromUser)
     CONFIG.SilentAim = v == true
     STATE.camPoint = nil
     STATE.camBase = nil
     STATE.camPointDirty = true
     STATE.camAngle = 180
     STATE.lastFire = 0
-    if UI.controls and UI.controls.toggles.SilentAim then pcall(UI.controls.toggles.SilentAim.set, CONFIG.SilentAim) end
+    if fromUser and UI.controls ~= nil and UI.controls.toggles.SilentAim ~= nil then pcall(UI.controls.toggles.SilentAim.set, CONFIG.SilentAim) end
 end
 
 function INIT.bindInput()
-    bind(UserInputService.InputBegan, function(input, processed)
-        if STATE.unloaded then return end
-        if processed and not STATE.listening then return end
-        local kc = input.KeyCode
-        if STATE.listening then
-            if input.UserInputType ~= Enum.UserInputType.Keyboard or kc == Enum.KeyCode.Unknown then return end
+    if not UserInputService then return end
+    addGlobalConn(UserInputService.InputBegan, "keyinput", function(input, processed)
+        if STATE.unloaded or input == nil then return end
+        if STATE.listening ~= nil then
+            if input.UserInputType ~= Enum.UserInputType.Keyboard or input.KeyCode == Enum.KeyCode.Unknown then return end
+            local kc = input.KeyCode
             local listener = STATE.listening
             STATE.listening = nil
             if kc == Enum.KeyCode.Escape then
                 if listener.cancel then pcall(listener.cancel) end
                 return
             end
-            if listener.apply then pcall(listener.apply, kc.Name) end
+            if listener.apply then pcall(listener.apply, normalizeKeyName(kc.Name) or kc.Name) end
             return
         end
-        if input.UserInputType ~= Enum.UserInputType.Keyboard or kc == Enum.KeyCode.Unknown then return end
-        local name = kc.Name
+        if processed then return end
+        if input.UserInputType ~= Enum.UserInputType.Keyboard or input.KeyCode == Enum.KeyCode.Unknown then return end
+        local name = input.KeyCode.Name
         local keys = CONFIG.Keys
         if name == keys.Toggle then
-            setEnabled(not CONFIG.Enabled)
+            setEnabled(not CONFIG.Enabled, true)
         elseif name == keys.UI then
-            if UI.gui then UI.setVisible(not STATE.uiVisible) end
+            if UI.gui ~= nil then
+                if UI.visible and not UI.minimized then UI.setOpen(false) else UI.setOpen(true) end
+            end
         elseif name == keys.Mode then
-            setSilent(not CONFIG.SilentAim)
+            setSilent(not CONFIG.SilentAim, true)
+            print("[RivalsAimbot] mode: " .. (CONFIG.SilentAim and "Silent Aim" or "Camera Aim"))
         elseif name == keys.Panic then
-            INIT.unload()
+            pcall(INIT.unload)
         end
+    end)
+end
+
+function INIT.bindTouchKeys()
+    -- touch fire zone input tracking (works with or without Auto Fire)
+    if not IS_MOBILE or not UserInputService then return end
+    local function touchId(input)
+        -- Roblox distinguishes concurrent touches by UserInputId; UserInputNumber is only a fallback
+        local id = input.UserInputId
+        if type(id) == "string" and #id > 0 then return id end
+        local num = input.UserInputNumber
+        if type(num) == "number" then return "n" .. tostring(num) end
+        return "touch"
+    end
+    local function isFireTouch(input)
+        if input == nil or input.Position == nil then return false end
+        if input.UserInputType ~= Enum.UserInputType.Touch then return false end
+        if CONFIG.TouchFireZone ~= true then return false end
+        return inFireZone(input.Position)
+    end
+    addGlobalConn(UserInputService.TouchStarted, "touch-start", function(input)
+        if STATE.unloaded or not isFireTouch(input) then return end
+        local id = touchId(input)
+        for i = 1, STATE.zoneCount do
+            if STATE.zoneInputs[i] == id then return end
+        end
+        if STATE.zoneCount < 8 then
+            STATE.zoneCount += 1
+            STATE.zoneInputs[STATE.zoneCount] = id
+        end
+    end)
+    addGlobalConn(UserInputService.TouchEnded, "touch-end", function(input)
+        if input == nil then return end
+        local id = touchId(input)
+        for i = 1, STATE.zoneCount do
+            if STATE.zoneInputs[i] == id then
+                STATE.zoneInputs[i] = STATE.zoneInputs[STATE.zoneCount]
+                STATE.zoneInputs[STATE.zoneCount] = nil
+                STATE.zoneCount -= 1
+                break
+            end
+        end
+    end)
+end
+
+function INIT.bindCamera()
+    local function attach(cam)
+        if STATE.camConn ~= nil then pcall(function() STATE.camConn:Disconnect() end); STATE.camConn = nil end
+        if cam == nil then return end
+        local ok, sig = pcall(function() return cam:GetPropertyChangedSignal("ViewportSize") end)
+        if ok and sig ~= nil then
+            local c = connect(sig, safe("viewport", function() UI.layout(false) end))
+            if c then
+                STATE.camConn = c
+                table.insert(STATE.connections, c)
+            end
+        end
+        UI.layout(false)
+    end
+    attach(Workspace.CurrentCamera)
+    addGlobalConn(Workspace:GetPropertyChangedSignal("CurrentCamera"), "camera-changed", function()
+        local cam = Workspace.CurrentCamera
+        if cam ~= nil then attach(cam) end
+    end)
+end
+
+function INIT.bindRoster()
+    if not Players then return end
+    addGlobalConn(Players.PlayerAdded, "player-added", function()
+        ESTATE.dirty = true
+        refreshPlayerList()
+    end)
+    addGlobalConn(Players.PlayerRemoving, "player-removed", function(plr)
+        ESTATE.dirty = true
+        if STATE.targetUser == plr then STATE.targetUser = nil; STATE.target = nil end
+        refreshPlayerList()
+    end)
+end
+
+function INIT.bindCharTracking()
+    if LocalPlayer == nil then return end
+    local function watch(char)
+        if char == nil then return end
+        ESTATE.dirty = true
+        ESTATE.toolDirty = true
+        local c = connect(char.ChildAdded, safe("char-child", function()
+            ESTATE.dirty = true
+            ESTATE.toolDirty = true
+        end))
+        if c then table.insert(STATE.charConns, c) end
+        local ok, sig = pcall(function() return char:GetPropertyChangedSignal("Parent") end)
+        if ok and sig ~= nil then
+            local c2 = connect(sig, safe("char-parent", function()
+                ESTATE.dirty = true
+                ESTATE.toolDirty = true
+            end))
+            if c2 then table.insert(STATE.charConns, c2) end
+        end
+    end
+    local function onNewChar(char)
+        disconnectList(STATE.charConns)
+        ESTATE.dirty = true
+        ESTATE.toolDirty = true
+        ESTATE.myChar = nil
+        STATE.target = nil
+        STATE.targetUser = nil
+        STATE.camPoint = nil
+        STATE.camBase = nil
+        STATE.camPointDirty = true
+        STATE.currentTool = nil
+        STATE.lastFire = 0
+        watch(char)
+    end
+    watch(LocalPlayer.Character)
+    addGlobalConn(LocalPlayer.CharacterAdded, "char-added", function(char)
+        onNewChar(char)
+        -- the UI survives respawn (ResetOnSpawn=false) but the game may destroy it; re-hook if it was recreated
+        if STATE.uiBuilt then UI.attachGuiHooks() end
+    end)
+    addGlobalConn(LocalPlayer.CharacterRemoving, "char-removing", function()
+        ESTATE.dirty = true
+        STATE.target = nil
+        STATE.targetUser = nil
     end)
 end
 
@@ -2397,92 +3827,157 @@ function INIT.unload()
     if STATE.unloaded then return end
     STATE.unloaded = true
     STATE.active = false
-    STATE.uiDrag = false
-    if STATE.hookInstalled then
-        if STATE.hookedNamecall and STATE.oldNamecall then
-            pcall(function() debug.setmetamethod(game, "__namecall", STATE.oldNamecall) end)
-        end
-        if type(restorefunctionFn) == "function" then
-            for _, h in ipairs(STATE.hookedFns) do pcall(restorefunctionFn, h.orig) end
-        end
-        STATE.hookInstalled = false
-        STATE.hookedFns = {}
+    STATE.touchAim = false
+    if STATE.listening and STATE.listening.cancel then pcall(STATE.listening.cancel) end
+    STATE.listening = nil
+    pcall(restoreHooks)
+    disconnectList(STATE.charConns)
+    disconnectList(STATE.uiConns)
+    disconnectList(STATE.connections)
+    STATE.camConn = nil
+    ESP.hideAll()
+    ESP.destroyHighlights()
+    for i = 1, #ESP.slots do espRemoveSlot(ESP.slots[i]) end
+    ESP.slots = {}
+    ESP.mode = nil
+    if UI.fovDraw ~= nil then
+        local d = UI.fovDraw
+        UI.fovDraw = nil
+        pcall(function() d:Remove() end)
     end
-    for _, c in ipairs(STATE.connections) do pcall(function() c:Disconnect() end) end
-    STATE.connections = {}
-    if UI.drawing then
-        for _, obj in ipairs(UI.drawing) do pcall(function() obj:Remove() end) end
+    if UI.gui ~= nil then
+        local g = UI.gui
+        UI.gui = nil
+        pcall(function() g:Destroy() end)
     end
-    UI.drawing = {}
-    if UI.gui then pcall(function() UI.gui:Destroy() end) end
-    UI.gui = nil
     STATE.uiBuilt = false
     pcall(function()
         if type(genv.RivalsAimbot) == "table" and genv.RivalsAimbot.__instance == INIT then genv.RivalsAimbot = nil end
         if genv.RivalsAimbotLoaded == INIT then genv.RivalsAimbotLoaded = nil end
     end)
-    print("[RivalsAimbot] unloaded, hooks restored, UI destroyed")
+    print("[RivalsAimbot] unloaded: hooks restored, UI destroyed, connections closed")
 end
 
-function INIT.start()
-    LocalPlayer = LocalPlayer or (Players and Players.LocalPlayer)
-    local saved = pullSaved()
-    local initial = sanitizeConfig(saved or deepCopy(DEFAULT_CONFIG))
-    local initialKeys = initial.Keys
-    for k, v in pairs(initial) do CONFIG[k] = v end
-    CONFIG.Keys = initialKeys
-    refreshAccentColors()
+function INIT.main()
+    if STATE.fatal then return end
+    -- If a previous instance is still around (even mid-load), unload it first and claim the slot.
+    local okPrev, prev = pcall(function() return genv.RivalsAimbotLoaded end)
+    if okPrev and type(prev) == "table" and prev ~= INIT and type(prev.unload) == "function" then pcall(prev.unload) end
+    genv.RivalsAimbotLoaded = INIT
+    -- wait for the camera and LocalPlayer (never assume they exist on mobile at load time)
+    local cam = Workspace.CurrentCamera
+    local t0 = os.clock()
+    while (cam == nil or (LocalPlayer == nil and Players ~= nil)) and (os.clock() - t0) < 8 and not STATE.unloaded do
+        task.wait(0.1)
+        if LocalPlayer == nil and Players ~= nil then LocalPlayer = Players.LocalPlayer end
+        cam = Workspace.CurrentCamera
+    end
+    if STATE.unloaded then return end
+    if cam == nil then
+        STATE.fatal = true
+        print("[RivalsAimbot] fatal: CurrentCamera still nil after 8s; script aborted")
+        pcall(function() if genv.RivalsAimbotLoaded == INIT then genv.RivalsAimbotLoaded = nil end end)
+        return
+    end
+    if LocalPlayer == nil and Players ~= nil then LocalPlayer = Players.LocalPlayer end
 
-    scanBudget = 600
-    pcall(function() scanForRemotes(ReplicatedStorage, 0, "ReplicatedStorage") end)
+    initRayParams()
+    refreshPlayerList()
+    refreshAll(os.clock(), true)
+    local okC, cv = pcall(function() return cam.ViewportSize end)
+    if okC and cv ~= nil then STATE.vpW, STATE.vpH = cv.X, cv.Y; STATE.centerX, STATE.centerY = cv.X * 0.5, cv.Y * 0.5 end
+
+    if IS_MOBILE then
+        print("[RivalsAimbot] mobile mode: touch AIM button, auto-fire toggle")
+        STATE.touchAim = true
+        STATE.touchFire = true
+    end
+
+    local saved = pullSaved()
+    CONFIG_IO.apply(saved ~= nil and saved or deepCopy(DEFAULT_CONFIG), false)
+
+    if ReplicatedStorage ~= nil then
+        scanBudget = 600
+        pcall(scanForRemotes, ReplicatedStorage, 0, "ReplicatedStorage")
+    end
     scanBudget = 200
-    pcall(function() scanForRemotes(workspace, 0, "Workspace") end)
+    pcall(scanForRemotes, Workspace, 0, "Workspace")
 
     local hooked = false
-    local okH, hres = pcall(installHooks)
-    if okH then hooked = hres == true end
-    STATE.hookInstalled = hooked
+    if API.hookmetamethod or API.hookfunction then
+        local ok, res = pcall(installHooks)
+        hooked = ok and res == true
+    else
+        logOnce("nohooks", "no hookmetamethod/hookfunction on this executor; silent aim disabled, camera aim only")
+    end
+    if not hooked then
+        STATE.silentSupported = false
+        logOnce("hookfail", "hooks unavailable; running in camera aim mode")
+    end
+    print("[RivalsAimbot] hooks=" .. (hooked and "on" or "off") .. " silent=" .. (STATE.silentSupported and "on" or "off") .. " input=" .. (IS_MOBILE and "touch" or "pc"))
 
-    local okUI, uiErr = pcall(UI.build)
-    if not okUI then print("[RivalsAimbot] UI build failed: " .. tostring(uiErr)) end
+    local okUI, uiRes = xpcall(UI.build, function(e) return tostring(e) end)
+    if not okUI then logOnce("uibuild-outer", "UI build error: " .. tostring(uiRes)) end
 
-    INIT.bindInput()
+    ESP.loopAwake()
+    INIT.bindCamera()
+    INIT.bindRoster()
+    INIT.bindCharTracking()
+    INIT.bindTouchKeys()
+    INIT.bindInput() -- PC hotkeys; on mobile they only fire if a physical keyboard is attached (End = panic)
 
-    local renderErrLogged = false
-    bind(RunService.RenderStepped, function(dt)
-        local ok, err = pcall(onRender, dt)
-        if not ok and not renderErrLogged then
-            renderErrLogged = true
-            print("[RivalsAimbot] render loop error: " .. tostring(err))
+    addGlobalConn(RunService.RenderStepped, "render", function(dt)
+        if STATE.unloaded then return end
+        onRender(dt)
+        UI.updatePulse(os.clock())
+        if STATE.fovDirty then
+            STATE.fovDirty = false
+            UI.updateFov()
         end
     end)
 
+    -- UI watchdog: if the game destroys/unparents the UI without firing Destroying, rebuild it (max once per 5 s).
+    task.spawn(safe("ui-watchdog", function()
+        while not STATE.unloaded do
+            task.wait(2)
+            if STATE.unloaded then break end
+            local gui = UI.gui
+            local bad = false
+            if not STATE.uiBuilt or gui == nil then
+                bad = true
+            else
+                local okP, parent = pcall(function() return gui.Parent end)
+                if not okP or parent == nil then bad = true end
+            end
+            if bad then UI.scheduleRebuild() end
+        end
+    end))
+
     genv.RivalsAimbot = {
         __instance = INIT,
-        version = STATE.version,
+        version = VERSION,
         Unload = INIT.unload,
         SaveConfig = CONFIG_IO.save,
         LoadConfig = CONFIG_IO.load,
         ResetConfig = CONFIG_IO.reset,
         Config = CONFIG,
         State = STATE,
-        SetEnabled = setEnabled,
-        SetSilent = setSilent,
+        SetEnabled = function(v) setEnabled(v, true) end,
+        SetSilent = function(v) setSilent(v, true) end,
+        RebuildUI = function() return UI.recreateNow() end,
     }
     genv.RivalsAimbotLoaded = INIT
-
-    print(string.format(
-        "[RivalsAimbot] loaded v%s | hooks=%s | silent=%s | remote candidates=%d | UI=%s",
-        STATE.version, tostring(hooked), tostring(STATE.silentSupported == true),
-        STATE.discoveredCount, tostring(STATE.uiBuilt == true)
-    ))
+    print(string.format("[RivalsAimbot] loaded v%s | ui=%s (%s) | overlays=%s | drawing=%s | remotes=%d",
+        VERSION, tostring(STATE.uiBuilt), tostring(UI.parentName), tostring(UI.drawMode), tostring(API.Drawing ~= nil), STATE.discoveredCount))
 end
 
 --============================== ENTRY ==============================
 do
-    local prev = genv.RivalsAimbotLoaded
-    if type(prev) == "table" and type(prev.unload) == "function" then
-        pcall(prev.unload)
-    end
-    INIT.start()
+    local okPrev, prev = pcall(function() return genv.RivalsAimbotLoaded end)
+    if okPrev and type(prev) == "table" and type(prev.unload) == "function" then pcall(prev.unload) end
 end
+xpcall(INIT.main, function(err)
+    STATE.fatal = true
+    pcall(function() if genv.RivalsAimbotLoaded == INIT then genv.RivalsAimbotLoaded = nil end end)
+    print("[RivalsAimbot] fatal: " .. tostring(err))
+end)
